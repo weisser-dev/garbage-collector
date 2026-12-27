@@ -32,11 +32,23 @@ const SAMPLES = [
   },
 ];
 
+const found = (label: string, clear: boolean, pieces: number, de: string, en: string, left: number, right: number) => ({
+  label, clear, pieces, position: { de, en }, box: { left, top: 0.2, right, bottom: 0.8 },
+});
+
+const SHELF = [
+  found('Kaffeemühle aus Holz', true, 1, 'ganz links', 'far left', 0.02, 0.22),
+  found('6 Zinnbecher mit Tiermotiven', true, 6, '2. von links', '2nd from the left', 0.27, 0.47),
+  found('Buch: Ganghofer, Die Martinsklause', true, 1, '3. von links', '3rd from the left', 0.52, 0.72),
+  found('Buch, roter Rücken, Titel nicht lesbar', false, 1, 'ganz rechts', 'far right', 0.77, 0.97),
+];
+
 /**
  * Deterministic fake for tests and demos. It does not look at the photos:
  *  - identify: a sample chosen by the first photo; the model name "mock-small" reports a confidence of 0.5, so
  *    escalation can be tried
  *  - grouping: photos 1+2 are one object, 3 is one, 4+5, 6, ...
+ *  - objects: one object; the model name "mock-shelf" finds four, of which the last is not recognisable
  *  - listing: a text built from the facts
  */
 export function mock(): Provider {
@@ -59,6 +71,8 @@ export function mock(): Provider {
           }
           return { groups };
         }
+        case 'objects':
+          return { objects: req.model === 'mock-shelf' ? SHELF : SHELF.slice(0, 1), truncated: false };
         case 'listing': {
           const facts = JSON.parse(req.prompt) as { name: string; summary: string; conditionNotes: string };
           return { title: facts.name, description: `Verkaufe ${facts.name}.\n${facts.summary}\n${facts.conditionNotes}` };

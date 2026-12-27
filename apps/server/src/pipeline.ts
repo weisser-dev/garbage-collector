@@ -7,6 +7,7 @@ import { AppError, errorMessage } from './errors.js';
 import { groupInChunks, type UnitGroup } from './grouping.js';
 import { acceptEdited, enhanceBasic, type ImageStore, MAX_MODEL_PHOTOS } from './images.js';
 import { finishListing } from './listing.js';
+import { combineFocus, type Find, type FocusHint, type FoundObject, type FoundObjects } from './objects.js';
 import type { Providers } from './providers/index.js';
 import type { SettingsStore } from './settings.js';
 import type { PriceSource } from './sources/types.js';
@@ -45,15 +46,23 @@ interface Deps {
   store: Store;
   settings: SettingsStore;
   images: ImageStore;
-  providers: Pick<Providers, 'identify' | 'judgeRelevance' | 'group' | 'writeListing' | 'editImage'>;
+  providers: Pick<Providers, 'identify' | 'judgeRelevance' | 'group' | 'findObjects' | 'writeListing' | 'editImage'>;
   sources: PriceSource[];
   concurrency: number;
   emit: (event: ItemEvent) => void;
   log?: (message: string, err: unknown) => void;
 }
 
+type Step = 'find' | 'identify' | 'pricing';
+
+/** Code of items the finder saw but could not recognise. */
+export const NEEDS_CLOSEUP = 'needs_closeup';
+
 /**
  * waiting -> (grouping ->) queued -> identifying -> pricing -> done | error
+ *
+ * "grouping" covers two steps: sorting the photos of a batch into items, then looking for several objects in items
+ * with one photo. An item with several objects is replaced by one item per object.
  *
  * The status in SQLite is the queue: on start, every unfinished item is put back into the step it was in, and
  * batches that were being grouped are grouped again. "waiting" items stay until their batch is processed.
@@ -66,8 +75,8 @@ export class Pipeline {
   private readonly pricingPool: Pool;
   /** Aborted on shutdown. Used directly by grouping and by requests a client waits for (listing, clean-up). */
   private readonly stopSignal = new AbortController();
-  /** One listing or clean-up per key at a time; a second request gets the result of the first. */
-  private readonly pending = new Map<string, Promise<Item>>();
+  /** One listing, clean-up or search for objects per key at a time; a second request gets the result of the first. */
+  private readonly pending = new Map<string, Promise<unknown>>();
 
   constructor(private readonly deps: Deps) {
     this.identifyPool = new Pool(deps.concurrency);
@@ -79,8 +88,19 @@ export class Pipeline {
     for (const { item } of this.deps.store.listByStatus(['queued', 'identifying', 'pricing'])) {
       this.start(item.id, item.status === 'pricing' && item.identification ? 'pricing' : 'identify');
     }
-    const batches = new Set(this.deps.store.listByStatus(['grouping']).map((r) => r.item.batchId));
-    for (const batchId of batches) this.startGrouping(this.batchItems(batchId, 'grouping'));
+    const sorting = new Map<string, { ids: string[]; findObjects: boolean }>();
+    for (const { item, grouping } of this.deps.store.listByStatus(['grouping'])) {
+      if (grouping?.step === 'find') {
+        this.start(item.id, 'find');
+        continue;
+      }
+      const findObjects = grouping?.findObjects ?? false;
+      const key = `${item.batchId} ${findObjects}`;
+      const batch = sorting.get(key) ?? { ids: [], findObjects };
+      batch.ids.push(item.id);
+      sorting.set(key, batch);
+    }
+    for (const { ids, findObjects } of sorting.values()) this.startGrouping(ids, findObjects);
   }
 
   stop(): void {
@@ -118,13 +138,24 @@ export class Pipeline {
   }
 
   /** Harmless to repeat: only items that are still waiting are touched. */
-  processBatch(batchId: string, grouping: ProcessBatchRequest['grouping']): Item[] {
+  processBatch(batchId: string, grouping: ProcessBatchRequest['grouping'], findObjects = true): Item[] {
     const waiting = this.batchItems(batchId, 'waiting');
-    if (grouping === 'auto' && waiting.length > 1) {
-      for (const id of waiting) this.setStatus(id, 'grouping');
-      this.startGrouping(waiting);
+    if (grouping === 'together') {
+      this.applyGroups([{ ids: waiting }], false);
     } else {
-      this.applyGroups(grouping === 'together' ? [{ ids: waiting }] : waiting.map((id) => ({ ids: [id] })));
+      // Objects that were already found in a held photo are single things; their cut-outs are not sorted again.
+      const [found, photos] = partition(waiting, (id) => this.deps.store.get(id)!.item.focus !== undefined);
+      const sort = grouping === 'auto' && photos.length > 1;
+      this.applyGroups([...found, ...(sort ? [] : photos)].map((id) => ({ ids: [id] })), findObjects);
+      if (sort) {
+        for (const id of photos) {
+          this.write(id, (r) => {
+            r.item.status = 'grouping';
+            r.grouping = { step: 'sort', findObjects };
+          });
+        }
+        this.startGrouping(photos, findObjects);
+      }
     }
     return this.deps.store.list(batchId).map((r) => r.item);
   }
@@ -138,9 +169,15 @@ export class Pipeline {
     return this.mergeRecords(records, waiting ? 'waiting' : 'queued');
   }
 
-  /** Moves photos to one new item. Both start again, unless the item was still waiting. */
+  /**
+   * Moves photos to one new item. Both start again, unless the item was still waiting.
+   *
+   * The focus stays with the original, even if its cut-out is moved: the overview alone still needs it. The new item
+   * gets none. Exception: when several found objects were merged, each one leaves together with its cut-out, so that
+   * splitting undoes the merge.
+   */
   split(id: string, photoIds: string[]): Item[] {
-    const { item } = this.editable(id);
+    const { item, finds = [] } = this.editable(id);
     const chosen = new Set(photoIds);
     const moved = item.photos.filter((p) => chosen.has(p.id));
     if (chosen.size === 0 || moved.length !== chosen.size) throw new AppError('invalid_split', 'Unknown photo id');
@@ -148,6 +185,9 @@ export class Pipeline {
 
     this.cancel(id);
     const status = item.status === 'waiting' ? 'waiting' : 'queued';
+    const [leaving, staying] = partition(finds, (f) => chosen.has(f.photoId));
+    const movedFinds = staying.length > 0 ? leaving : [];
+    const movedFocus = combineFocus(movedFinds);
     const created: Item = {
       id: randomUUID(),
       batchId: item.batchId,
@@ -155,14 +195,16 @@ export class Pipeline {
       updatedAt: new Date().toISOString(),
       status,
       ...cover(moved),
+      ...(movedFocus && { focus: movedFocus }),
       checkAnswers: {},
       sources: [],
       manual: [],
     };
     const original = this.deps.store.transaction(() => {
-      this.deps.store.insert([{ item: created, aiExcluded: {}, overrides: {} }]);
+      this.deps.store.insert([{ item: created, aiExcluded: {}, overrides: {}, ...(movedFocus && { finds: movedFinds }) }]);
       return this.change(id, (r) => {
         Object.assign(r.item, cover(item.photos.filter((p) => !chosen.has(p.id))));
+        setFinds(r, staying.length > 0 ? staying : finds);
         reset(r, status);
       });
     }).item;
@@ -248,7 +290,7 @@ export class Pipeline {
 
   writeListing(id: string, regenerate: boolean): Promise<Item> {
     return this.once(`listing:${id}`, async () => {
-      const { item } = this.editable(id);
+      const { item, finds = [] } = this.editable(id);
       if (item.listing && !regenerate) return item;
       if (!item.identification || item.status !== 'done') {
         throw new AppError('item_not_ready', 'The item has to be identified and priced first', 409);
@@ -256,6 +298,8 @@ export class Pipeline {
       const { identification, checkAnswers } = item;
       const { text, generatedBy } = await this.deps.providers.writeListing(
         identification, checkAnswers, this.deps.settings.get(), this.stopSignal.signal,
+        // Without the overview, the photos of the ad show nothing else that would need a word.
+        finds.some((f) => item.photos.some((p) => p.id === f.overviewId)) ? item.focus : undefined,
       );
       return this.write(id, (r) => {
         const price = r.item.valuation?.realisticPriceEur ?? 0;
@@ -303,9 +347,10 @@ export class Pipeline {
     });
   }
 
-  private once(key: string, job: () => Promise<Item>): Promise<Item> {
+  /** Keys start with the kind of job, so one key always stands for one type of result. */
+  private once<T>(key: string, job: () => Promise<T>): Promise<T> {
     const running = this.pending.get(key);
-    if (running) return running;
+    if (running) return running as Promise<T>;
     const promise = job().finally(() => this.pending.delete(key));
     this.pending.set(key, promise);
     return promise;
@@ -318,7 +363,7 @@ export class Pipeline {
     return this.deps.store.listByStatus([status]).filter((r) => r.item.batchId === batchId).map((r) => r.item.id);
   }
 
-  private startGrouping(ids: string[]): void {
+  private startGrouping(ids: string[], findObjects: boolean): void {
     const { signal } = this.stopSignal;
     // An item merged by hand while waiting is represented by its cover and stays one item.
     const thumb = (id: string) => {
@@ -338,13 +383,13 @@ export class Pipeline {
       },
     )
       .then((groups) => {
-        if (!signal.aborted) this.applyGroups(groups);
+        if (!signal.aborted) this.applyGroups(groups, findObjects);
       })
       .catch((err: unknown) => this.deps.log?.('Grouping could not be applied', err));
   }
 
-  /** Merges and queues. Items deleted in the meantime are left out. */
-  private applyGroups(groups: UnitGroup[]): void {
+  /** Merges and queues, or looks for objects first. Items deleted in the meantime are left out. */
+  private applyGroups(groups: UnitGroup[], findObjects: boolean): void {
     for (const { ids, note } of groups) {
       const records = ids.map((id) => this.deps.store.get(id)).filter((r) => r !== undefined);
       const [first] = records;
@@ -353,21 +398,29 @@ export class Pipeline {
         this.mergeRecords(records, 'queued');
         continue;
       }
+      const find = findObjects && first.item.photos.length === 1 && !first.item.focus;
       this.write(first.item.id, (r) => {
-        r.item.status = 'queued';
         if (note) r.item.groupingNote = note;
+        delete r.grouping;
+        r.item.status = find ? 'grouping' : 'queued';
+        if (find) r.grouping = { step: 'find', then: 'queued' };
       });
-      this.start(first.item.id, 'identify');
+      this.start(first.item.id, find ? 'find' : 'identify');
     }
   }
 
   private mergeRecords(records: ItemRecord[], status: 'waiting' | 'queued'): Item {
     const [first, ...others] = records as [ItemRecord, ...ItemRecord[]];
     for (const r of records) this.cancel(r.item.id);
+    // Merging a close-up into a found object keeps the focus, whichever of the two survives. Merging objects from the
+    // same overview makes them one lot (combineFocus), and that overview is kept once.
+    const { finds, repeated } = joinFinds(records.flatMap((r) => r.finds ?? []));
+    const [dropped, photos] = partition(records.flatMap((r) => r.item.photos), (p) => repeated.has(p.id));
     const merged = this.deps.store.transaction(() => {
       for (const r of others) this.deps.store.delete(r.item.id);
       return this.change(first.item.id, (r) => {
-        Object.assign(r.item, cover(records.flatMap((x) => x.item.photos)));
+        Object.assign(r.item, cover(photos));
+        setFinds(r, finds);
         // Prices entered by hand belong to the object, whichever item they were entered on.
         r.item.manual = records.find((x) => x.item.manual.length > 0)?.item.manual ?? [];
         reset(r, status);
@@ -375,8 +428,119 @@ export class Pipeline {
     });
     for (const r of others) this.deps.emit({ type: 'deleted', id: r.item.id });
     this.deps.emit({ type: 'item', item: merged.item });
+    if (dropped.length > 0) {
+      this.deps.images.remove(dropped).catch((err: unknown) => this.deps.log?.('Files could not be deleted', err));
+    }
     if (status === 'queued') this.start(first.item.id, 'identify');
     return merged.item;
+  }
+
+  // --- Several objects in one photo ----------------------------------------------------------------------------
+
+  /** On request, for one item. A failure or a single object leaves the item as it was. */
+  findObjects(id: string): Promise<Item[]> {
+    return this.once(`objects:${id}`, async () => {
+      const { item } = this.editable(id);
+      if (item.photos.length !== 1) {
+        throw new AppError('several_photos', 'Only items with exactly one photo can be searched for objects', 409);
+      }
+      this.cancel(id);
+      this.write(id, (r) => {
+        r.grouping = { step: 'find', then: r.item.status };
+        r.item.status = 'grouping';
+      });
+      const run = new AbortController();
+      this.runs.set(id, run);
+      try {
+        // Not through the pool: the user is waiting for the answer, possibly behind a whole batch.
+        const items = await this.replaceByObjects(id, run);
+        return items ?? [this.leaveFind(id)];
+      } catch (err) {
+        // After a shutdown the search continues on the next start.
+        if (this.isCurrent(id, run)) this.leaveFind(id);
+        if (!this.deps.store.get(id)) throw notFound();
+        throw err;
+      }
+    });
+  }
+
+  /** The same as a step of a batch. A failure must not lose the photo, so it continues as one item. */
+  private async find(id: string, run: AbortController): Promise<void> {
+    let note: string | undefined;
+    try {
+      if (await this.replaceByObjects(id, run)) return;
+    } catch (err) {
+      if (!this.isCurrent(id, run)) return;
+      if (!(err instanceof AppError)) this.deps.log?.(`Search for objects in item ${id} failed`, err);
+      note = `Could not check whether this photo shows several objects: ${err instanceof AppError ? err.message : 'unexpected error'}`;
+    }
+    this.leaveFind(id, note);
+  }
+
+  /** Ends the search with the item still there: back to the status before, and on with the work it stands for. */
+  private leaveFind(id: string, note?: string): Item {
+    this.cancel(id);
+    const { item } = this.write(id, (r) => {
+      r.item.status = r.grouping?.step === 'find' ? r.grouping.then : 'queued';
+      delete r.grouping;
+      if (note) r.item.groupingNote = [r.item.groupingNote, note].filter(Boolean).join(' ');
+      if (r.item.status === 'done') revalue(r, this.deps.settings.get()); // the settings may have changed meanwhile
+    });
+    if (item.status === 'queued' || item.status === 'identifying') this.start(id, 'identify');
+    if (item.status === 'pricing') this.start(id, 'pricing');
+    return item;
+  }
+
+  /**
+   * Asks the model and, if there is more than one object, replaces the item by one item per object. Returns undefined
+   * when there is nothing to replace. What was known about the item (prices, listing) described the photo as one
+   * thing and goes with it.
+   */
+  private async replaceByObjects(id: string, run: AbortController): Promise<Item[] | undefined> {
+    const { images, providers, settings, store } = this.deps;
+    const photo = store.get(id)!.item.photos[0]!;
+    const found = await providers.findObjects(await images.read(photo), settings.get(), run.signal);
+    this.assertCurrent(id, run);
+    if (found.objects.length < 2) return undefined;
+
+    const files: Photo[] = [];
+    let records: ItemRecord[];
+    let old: Item;
+    try {
+      const parts: ObjectPhotos[] = [];
+      for (const object of found.objects) {
+        const cutOut = object.box && (await images.cutOut(photo, object.box));
+        if (cutOut) files.push(cutOut);
+        const overview = await images.duplicate(photo);
+        files.push(overview);
+        parts.push({ object, cutOut, overview });
+      }
+      this.assertCurrent(id, run);
+      const current = store.get(id)!;
+      old = current.item;
+      const then = current.grouping?.step === 'find' && current.grouping.then === 'waiting' ? 'waiting' : 'queued';
+      records = objectRecords(old, parts, found, then);
+      store.transaction(() => {
+        store.delete(id);
+        store.insert(records);
+      });
+    } catch (err) {
+      await images.remove(files);
+      throw err;
+    }
+
+    this.cancel(id);
+    this.deps.emit({ type: 'deleted', id });
+    for (const { item } of records) {
+      this.deps.emit({ type: 'item', item });
+      if (item.status === 'queued') this.start(item.id, 'identify');
+    }
+    await images.remove(old.photos).catch((err: unknown) => this.deps.log?.('Files could not be deleted', err));
+    return records.map((r) => r.item);
+  }
+
+  private assertCurrent(id: string, run: AbortController): void {
+    if (!this.isCurrent(id, run)) throw new AppError('cancelled', 'Cancelled', 409);
   }
 
   // --- Runs ----------------------------------------------------------------------------------------------------
@@ -386,7 +550,7 @@ export class Pipeline {
     const record = this.deps.store.get(id);
     if (!record) throw notFound();
     if (record.item.status === 'grouping') {
-      throw new AppError('grouping_in_progress', 'The photos of this batch are being sorted, try again in a moment', 409);
+      throw new AppError('grouping_in_progress', 'The photos of this batch are being sorted or searched for objects, try again in a moment', 409);
     }
     return record;
   }
@@ -396,18 +560,19 @@ export class Pipeline {
     this.runs.delete(id);
   }
 
-  private start(id: string, step: 'identify' | 'pricing'): void {
+  private start(id: string, step: Step): void {
     const run = new AbortController();
     this.runs.set(id, run);
     this.schedule(id, step, run);
   }
 
-  private schedule(id: string, step: 'identify' | 'pricing', run: AbortController): void {
-    const pool = step === 'identify' ? this.identifyPool : this.pricingPool;
+  private schedule(id: string, step: Step, run: AbortController): void {
+    const pool = step === 'pricing' ? this.pricingPool : this.identifyPool;
     pool.add(async () => {
       if (!this.isCurrent(id, run)) return;
       try {
-        if (step === 'identify') await this.identify(id, run);
+        if (step === 'find') await this.find(id, run);
+        else if (step === 'identify') await this.identify(id, run);
         else await this.price(id, run);
       } catch (err) {
         if (!this.isCurrent(id, run)) return;
@@ -430,10 +595,13 @@ export class Pipeline {
 
   private async identify(id: string, run: AbortController): Promise<void> {
     this.setStatus(id, 'identifying');
-    const { photos } = this.deps.store.get(id)!.item;
+    const record = this.deps.store.get(id)!;
+    const { photos } = record.item;
     const images = await this.deps.images.forModel(photos);
     if (!this.isCurrent(id, run)) return;
-    const result = await this.deps.providers.identify(images, photos.length, this.deps.settings.get(), run.signal);
+    const result = await this.deps.providers.identify(
+      images, photos.length, this.deps.settings.get(), run.signal, focusHint(record),
+    );
     if (!this.isCurrent(id, run)) return;
     this.write(id, (r) => {
       r.item.identification = result.identification;
@@ -447,7 +615,7 @@ export class Pipeline {
   }
 
   private async price(id: string, run: AbortController): Promise<void> {
-    const identification = this.deps.store.get(id)?.item.identification;
+    const { identification, focus } = this.deps.store.get(id)?.item ?? {};
     if (!identification) throw new AppError('internal', 'Item has no identification');
     const settings = this.deps.settings.get();
 
@@ -460,7 +628,9 @@ export class Pipeline {
     const comparables: Comparable[] = sources.flatMap((s) => s.comparables);
     if (settings.filterOutliers && comparables.length > 0) {
       try {
-        aiExcluded = await this.deps.providers.judgeRelevance(identification, comparables, settings, run.signal);
+        aiExcluded = await this.deps.providers.judgeRelevance(
+          identification, comparables, settings, run.signal, focus?.pieces,
+        );
       } catch (err) {
         if (!this.isCurrent(id, run)) return;
         // Prices without the check are still useful; say so instead of failing the item.
@@ -515,6 +685,41 @@ function cover(photos: Photo[]): Pick<Item, 'photos' | 'originalName' | 'imageUr
 /** Which photos the identification model gets, regardless of their order. */
 const sentPhotos = (photos: Photo[]) => photos.slice(0, MAX_MODEL_PHOTOS).map((p) => p.id).sort().join();
 
+function focusHint({ item, finds = [] }: ItemRecord): FocusHint | undefined {
+  if (!item.focus) return undefined;
+  const overviewIds = new Set(finds.map((f) => f.overviewId));
+  const overviews = item.photos.slice(0, MAX_MODEL_PHOTOS).flatMap((p, i) => (overviewIds.has(p.id) ? [i + 1] : []));
+  return { focus: item.focus, overviews };
+}
+
+function setFinds(r: ItemRecord, finds: Find[]): void {
+  delete r.finds;
+  delete r.item.focus;
+  const focus = combineFocus(finds);
+  if (!focus) return;
+  r.finds = finds;
+  r.item.focus = focus;
+}
+
+/** Finds of several items for one item. repeated: ids of overview photos that are already there once. */
+function joinFinds(all: Find[]): { finds: Find[]; repeated: Set<string> } {
+  const overviews = new Map<string, string>(); // groupId -> photo id
+  const repeated = new Set<string>();
+  const finds = all.map((f) => {
+    const kept = overviews.get(f.focus.groupId);
+    if (kept === undefined) overviews.set(f.focus.groupId, f.overviewId);
+    // An object without a cut-out is represented by its own overview, so that one stays.
+    if (kept === undefined || f.photoId === f.overviewId || kept === f.overviewId) return f;
+    repeated.add(f.overviewId);
+    return { ...f, overviewId: kept };
+  });
+  return { finds, repeated };
+}
+
+function partition<T>(list: T[], test: (value: T) => boolean): [T[], T[]] {
+  return [list.filter(test), list.filter((v) => !test(v))];
+}
+
 function reorder(photos: Photo[], order: string[]): Photo[] {
   const byId = new Map(photos.map((p) => [p.id, p]));
   if (order.length !== photos.length || new Set(order).size !== order.length || !order.every((id) => byId.has(id))) {
@@ -525,7 +730,7 @@ function reorder(photos: Photo[], order: string[]): Photo[] {
 
 /**
  * Back to the start. What the user entered stays: manual prices, decisions about comparables, answers to checks and
- * a listing edited by hand.
+ * a listing edited by hand. The focus stays too, it says which object the photos are about.
  */
 function reset(r: ItemRecord, status: 'waiting' | 'queued'): void {
   r.item.status = status;
@@ -536,7 +741,51 @@ function reset(r: ItemRecord, status: 'waiting' | 'queued'): void {
   delete r.item.valuation;
   delete r.item.error;
   delete r.item.groupingNote;
+  delete r.grouping;
   if (!r.item.listing?.edited) delete r.item.listing;
+}
+
+interface ObjectPhotos {
+  object: FoundObject;
+  cutOut?: Photo;
+  overview: Photo;
+}
+
+/** One new item per object, in the order the model gave. */
+function objectRecords(old: Item, parts: ObjectPhotos[], found: FoundObjects, status: 'waiting' | 'queued'): ItemRecord[] {
+  const now = new Date().toISOString();
+  const groupId = randomUUID();
+  return parts.map(({ object, cutOut, overview }, i) => {
+    const photos = cutOut ? [cutOut, overview] : [overview];
+    const { label, position, box, pieces } = object;
+    const finds: Find[] = [
+      {
+        focus: { label, position, ...(box && { box }), pieces, fromPhoto: old.originalName, groupId, ofTotal: parts.length },
+        photoId: photos[0]!.id,
+        overviewId: overview.id,
+      },
+    ];
+    const last = i === parts.length - 1;
+    const item: Item = {
+      id: randomUUID(),
+      batchId: old.batchId,
+      createdAt: old.createdAt, // stays where the photo was in the list
+      updatedAt: now,
+      status: object.clear ? status : 'error',
+      ...cover(photos),
+      focus: finds[0]!.focus,
+      ...(last && found.truncated && {
+        groupingNote: `The photo shows more objects than were taken (${parts.length}); photograph the rest separately or raise the limit in the settings`,
+      }),
+      checkAnswers: {},
+      sources: [],
+      manual: [],
+      ...(!object.clear && {
+        error: { code: NEEDS_CLOSEUP, message: 'Not recognisable in the overview photo; take a photo of this object alone' },
+      }),
+    };
+    return { item, aiExcluded: {}, overrides: {}, finds };
+  });
 }
 
 const notFound = () => new AppError('not_found', 'Item not found', 404);

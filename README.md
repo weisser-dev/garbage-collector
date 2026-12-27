@@ -11,6 +11,9 @@ It is a self-hosted web app (installable PWA, German and English) for one househ
 - **Several photos per object.** A cutlery set needs an overview, the hallmark and a detail. The app can sort a batch
   into objects on its own, or you tell it that every photo is its own thing, or that all of them show one thing.
   Sorting is done by a model and is sometimes wrong: you can merge items and split photos off with one tap.
+- **Several objects in one photo.** Photograph a whole shelf: a model lists what is in the picture, and each book, jug
+  or set of cups becomes an item of its own with a cut-out, its own identification and its own price. See
+  [below](#several-objects-in-one-photo).
 - **Identification.** A vision model sees all photos of an object in one call, names the object, brand and model, judges
   the visible condition and writes search queries. A fast model can go first, with a second opinion from a stronger one
   when the first is less than, say, 80 % sure. That certainty is the model's own estimate: it saves quota, it does not
@@ -31,7 +34,7 @@ It is a self-hosted web app (installable PWA, German and English) for one househ
   original before you use it. The original is never changed.
 - **Export.** CSV of the whole batch for the estate paperwork.
 
-The prompts are plain skill files in [`skills/`](skills): `appraise-item`, `group-photos`, `write-listing`.
+The prompts are plain skill files in [`skills/`](skills): `appraise-item`, `find-objects`, `group-photos`, `write-listing`.
 
 Known limits: the price for a defective item without defective offers to compare with is a flat 30 % of the working
 price, an assumption, not data. The relevance check does not separate new from used offers. In batches of more than 20
@@ -39,6 +42,28 @@ photos, pictures of one object that are far apart in upload order can stay separ
 
 The sale chance is a heuristic from supply, price spread and identification confidence. It is not based on sold
 items; neither marketplace makes those available to an app like this.
+
+## Several objects in one photo
+
+When a held batch is processed, every item with exactly one photo is checked first. If the photo shows more than one
+thing that would be sold separately, the item is replaced by one item per object. Each gets a cut-out as its cover and
+keeps the overview photo. Things sold as one lot stay together: numbered volumes, a coffee service, six matching cups.
+You can switch the check off for a batch, or start it for a single item later. Uploads that are processed at once are
+not checked.
+
+- **Unreadable things are not guessed.** A spine that is too dark, blurred or cut off becomes an item that asks for a
+  close-up. It is not priced. Photograph it alone and merge the two, retry it anyway, or delete it.
+- **There is a limit**, 30 objects per photo by default (2 to 60 in the settings). Things that are completely in the
+  picture come first, rows cut off by its edge last. The last item says when there was more.
+- **Every object costs** one identification (two with a second opinion) and one price lookup. A shelf of 30 books takes
+  a while, because the pauses between Kleinanzeigen requests stay.
+- **It makes mistakes.** Titles can be misread, sets split or combined wrongly. Merge what belongs together: objects
+  from the same overview then count as one lot. For books, the edition is usually unknown, because only the spine is
+  visible, and the price is that of any edition.
+- If the check fails, the photo is processed as one item and says so.
+
+The photo is searched at 2000 px. One shelf board per photo, from the front and in good light, reads much better than a
+whole bookcase.
 
 ## AI providers
 
@@ -113,7 +138,7 @@ npm run typecheck
 - `packages/shared`: types and the HTTP contract shared by both sides
 - `apps/server`: Fastify, SQLite, job queue, provider and price source adapters, valuation
 - `apps/web`: React PWA; `VITE_MOCK=1 npm run dev -w @gc/web` runs it with sample data and no server
-- `skills/`: the prompts for identification, photo sorting and listing texts, each with its JSON schema
+- `skills/`: the prompts for identification, finding objects, photo sorting and listing texts, each with its JSON schema
 
 ## Roadmap
 

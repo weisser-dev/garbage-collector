@@ -7,6 +7,8 @@ const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
   ['status', (i) => i.status],
   ['file_name', (i) => i.originalName],
   ['photo_count', (i) => i.photos.length],
+  ['found_as', (i) => i.focus?.label],
+  ['from_photo', (i) => i.focus?.fromPhoto],
   ['name', (i) => i.identification?.name],
   ['brand', (i) => i.identification?.brand],
   ['model', (i) => i.identification?.model],

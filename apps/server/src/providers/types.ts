@@ -3,7 +3,7 @@ import type { JsonSchema } from '../skill.js';
 
 /** One structured question to a model, with or without a photo. */
 export interface JsonRequest {
-  task: 'identify' | 'grouping' | 'listing' | 'relevance';
+  task: 'identify' | 'grouping' | 'objects' | 'listing' | 'relevance';
   /** Trusted instructions. */
   system: string;
   /** User turn. May contain untrusted text (listing titles), clearly marked as data. */

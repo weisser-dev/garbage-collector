@@ -169,4 +169,23 @@ describe('upload queue', () => {
     expect(log).toEqual(['upload a', 'process separate']);
     expect(queue.getSnapshot()).toMatchObject({ entries: [], sent: 1, persisted: false });
   });
+
+  it.each([
+    ['auto', true, true],
+    ['separate', false, false],
+    ['together', true, false],
+  ] as const)('starts a %s batch (switch %s) with findObjects %s, also after a restart', async (grouping, chosen, sent) => {
+    const store = memoryStore();
+    const before = setup(server().fetch, store).queue;
+    await before.add([photo('a')]);
+    await before.setGrouping(grouping);
+    await before.setFindObjects(chosen);
+    const { fetch } = server();
+    const after = setup(fetch, store).queue;
+    await after.load();
+    expect(after.getSnapshot().findObjects).toBe(chosen);
+    await after.send();
+    expect(JSON.parse(fetch.mock.calls.at(-1)![1].body as string)).toMatchObject({ findObjects: sent });
+    expect(after.getSnapshot().findObjects).toBe(true);
+  });
 });

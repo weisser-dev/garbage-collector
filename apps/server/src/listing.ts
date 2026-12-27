@@ -1,11 +1,11 @@
-import type { CheckAnswer, Identification, Item } from '@gc/shared';
+import type { CheckAnswer, Identification, Item, ObjectFocus } from '@gc/shared';
 import type { ListingText } from './skill.js';
 
 export const MAX_TITLE = 65;
 export const MAX_DESCRIPTION = 4000;
 
 /** What the model may use. Everything it is not told here, it must not claim. */
-export function listingFacts(identification: Identification, answers: Record<string, CheckAnswer>) {
+export function listingFacts(identification: Identification, answers: Record<string, CheckAnswer>, focus?: ObjectFocus) {
   const { name, brand, model, category, condition, conditionNotes, summary, confidence, checks } = identification;
   return {
     name,
@@ -16,6 +16,8 @@ export function listingFacts(identification: Identification, answers: Record<str
     condition,
     conditionNotes: conditionNotes.de,
     summary: summary.de,
+    // Set when a photo of the ad also shows things that are not part of the offer.
+    ...(focus && { oneOfSeveralInPhoto: { label: focus.label, pieces: focus.pieces } }),
     checks: checks.map((c) => ({
       question: c.question.de,
       answer: describeAnswer(answers[c.id], c.seenInPhotos),

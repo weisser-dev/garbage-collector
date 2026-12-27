@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { Photo } from '@gc/shared';
 import sharp from 'sharp';
 import { AppError } from './errors.js';
+import type { Box } from './objects.js';
 
 const ACCEPTED = new Set(['jpeg', 'png', 'webp', 'heif']);
 const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
@@ -17,9 +18,31 @@ export const MAX_MODEL_PHOTOS = 8;
 const MULTI_PHOTO_SIDE = 1400;
 /** Long side of an enhanced copy. */
 const ENHANCED_SIDE = 1600;
+/** Margin around the box of a found object, on each side: share of the box, and at least this many px. */
+const CUT_MARGIN = 0.12;
+const CUT_MARGIN_MIN = 20;
+/** A cut-out that is almost the whole photo adds nothing. */
+const CUT_MAX_AREA = 0.9;
 const INPUT = { limitInputPixels: 100_000_000 };
 
 const inside = (side: number) => ({ width: side, height: side, fit: 'inside' as const, withoutEnlargement: true });
+
+const describe = (id: string, originalName: string): Photo => ({
+  id, originalName, imageUrl: `/media/${id}.jpg`, thumbUrl: `/media/${id}_thumb.jpg`,
+});
+
+/** Box plus margin in whole pixels, inside the photo. Exported for tests. */
+export function cutRegion(box: Box, width: number, height: number) {
+  const span = (start: number, size: number, total: number) => {
+    const margin = Math.max(CUT_MARGIN * size * total, CUT_MARGIN_MIN);
+    const from = Math.max(0, Math.floor(start * total - margin));
+    const to = Math.min(total, Math.ceil((start + size) * total + margin));
+    return { from, length: to - from };
+  };
+  const x = span(box.x, box.w, width);
+  const y = span(box.y, box.h, height);
+  return { left: x.from, top: y.from, width: x.length, height: y.length };
+}
 
 export class ImageStore {
   readonly dir: string;
@@ -61,7 +84,33 @@ export class ImageStore {
     }
     await writeFile(this.path(id), full);
     await writeFile(this.thumbPath(id), thumb);
-    return { id, originalName, imageUrl: `/media/${id}.jpg`, thumbUrl: `/media/${id}_thumb.jpg` };
+    return describe(id, originalName);
+  }
+
+  /** A new photo that shows one region of another one, or undefined when the region is practically everything. */
+  async cutOut(photo: Photo, box: Box): Promise<Photo | undefined> {
+    const source = await this.read(photo);
+    const { width, height } = await sharp(source).metadata();
+    const region = cutRegion(box, width!, height!);
+    if (region.width * region.height > CUT_MAX_AREA * width! * height!) return undefined;
+    const full = await sharp(source).extract(region).jpeg({ quality: 90 }).toBuffer();
+    const thumb = await sharp(full).resize(inside(400)).jpeg({ quality: 78 }).toBuffer();
+    const id = randomUUID();
+    await writeFile(this.path(id), full);
+    await writeFile(this.thumbPath(id), thumb);
+    return describe(id, photo.originalName);
+  }
+
+  /**
+   * The same picture under a new id. The files are hard links: no extra space, and the data stays until the last
+   * item that uses it is deleted. That is safe because stored photos are never changed in place. File systems
+   * without hard links get a copy.
+   */
+  async duplicate(photo: Photo): Promise<Photo> {
+    const id = randomUUID();
+    const pairs = [[this.path(photo.id), this.path(id)], [this.thumbPath(photo.id), this.thumbPath(id)]] as const;
+    for (const [from, to] of pairs) await link(from, to).catch(() => copyFile(from, to));
+    return describe(id, photo.originalName);
   }
 
   read(photo: Photo): Promise<Buffer> {

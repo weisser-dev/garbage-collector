@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import type { Comparable, Item, ItemStatus } from '@gc/shared';
+import type { Find } from './objects.js';
 
 export type ExcludedReason = NonNullable<Comparable['excludedReason']>;
 
@@ -12,6 +13,14 @@ export interface ItemRecord {
   aiExcluded: Record<string, ExcludedReason>;
   /** Decisions made by the user, by url. They win over every filter. */
   overrides: Record<string, boolean>;
+  /** Where the photos of an item with a focus came from. item.focus is derived from it. */
+  finds?: Find[];
+  /**
+   * What an item with status "grouping" is waiting for, so that a restart can continue. sort: its batch is being
+   * sorted. find: its photo is being searched for several objects; if there is only one, the item goes to `then`.
+   * Missing in items written by older versions, which only knew sorting.
+   */
+  grouping?: { step: 'sort'; findObjects: boolean } | { step: 'find'; then: ItemStatus };
 }
 
 interface Row {

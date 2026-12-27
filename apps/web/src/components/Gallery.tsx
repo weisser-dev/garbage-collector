@@ -56,9 +56,12 @@ export function Gallery({ item, name, run, busy, onSplit }: { item: Item; name: 
             <button type="button" className="button button-small" disabled={busy || index === photos.length - 1} onClick={() => reorder(index + 1)}>
               {t.photos.right} →
             </button>
-            <button type="button" className="button button-small" disabled={busy} onClick={split}>
-              {t.photos.split}
-            </button>
+            {/* A cut-out and its overview are one object by construction. */}
+            {!item.focus && (
+              <button type="button" className="button button-small" disabled={busy} onClick={split}>
+                {t.photos.split}
+              </button>
+            )}
           </div>
         </>
       )}

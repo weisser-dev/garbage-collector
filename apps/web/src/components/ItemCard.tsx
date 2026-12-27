@@ -1,12 +1,13 @@
+import { useState } from 'react';
 import type { Item } from '@gc/shared';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPercent, formatPrice, priceOf, verdictOf } from '../format';
+import { formatNumber, formatPercent, formatPrice, needsCloseup, priceOf, verdictOf } from '../format';
 import { decidedBy, needsCheck } from '../explain';
 import { CheckIcon } from './Icons';
 import { VerdictTag } from './VerdictTag';
 
 export function itemName(item: Item, fallback: string): string {
-  return item.identification?.name || item.originalName || fallback;
+  return item.identification?.name || item.focus?.label || item.originalName || fallback;
 }
 
 export interface Selection {
@@ -15,8 +16,26 @@ export interface Selection {
   toggle: () => void;
 }
 
+/** Deleting is the next step for an object nobody could recognise, so it sits on the card. Two taps. */
+function CardDelete({ name, onDelete }: { name: string; onDelete: () => void }) {
+  const { t } = useI18n();
+  const [confirming, setConfirming] = useState(false);
+  const label = confirming ? t.detail.deleteConfirm : t.detail.delete;
+  return (
+    <button
+      type="button"
+      className="button button-danger card-delete"
+      aria-label={`${label}: ${name}`}
+      onClick={() => (confirming ? onDelete() : setConfirming(true))}
+      onBlur={() => setConfirming(false)}
+    >
+      {label}
+    </button>
+  );
+}
+
 /** With `selection` the card is picked instead of opened. */
-export function ItemCard({ item, selection }: { item: Item; selection?: Selection }) {
+export function ItemCard({ item, selection, onDelete }: { item: Item; selection?: Selection; onDelete?: () => void }) {
   const { t, locale } = useI18n();
   const id = item.identification;
   const name = itemName(item, t.item.unnamed);
@@ -25,6 +44,8 @@ export function ItemCard({ item, selection }: { item: Item; selection?: Selectio
   const valuation = item.status === 'done' ? item.valuation : undefined;
   const extra = item.photos.length - 1;
   const who = decidedBy(item, t, locale);
+  const closeup = needsCloseup(item);
+  const focus = item.focus;
 
   return (
     <article className={`card card-${verdictOf(item)}${selection?.selected ? ' is-selected' : ''}`} data-testid="item-card">
@@ -50,6 +71,12 @@ export function ItemCard({ item, selection }: { item: Item; selection?: Selectio
           )}
         </h2>
         {makes && <p className="muted">{makes}</p>}
+        {focus && (
+          <p className="card-origin muted">
+            {t.item.fromPhoto(focus.fromPhoto, focus.ofTotal)}
+            {focus.pieces > 1 && <strong> · {t.item.pieces(focus.pieces)}</strong>}
+          </p>
+        )}
         <VerdictTag item={item} />
         {needsCheck(item) && (
           <span className="hint">
@@ -88,7 +115,14 @@ export function ItemCard({ item, selection }: { item: Item; selection?: Selectio
           )}
         </dl>
       )}
-      {item.status === 'error' && item.error && <p className="card-note error-text">{item.error.message}</p>}
+      {closeup ? (
+        <>
+          <p className="card-note">{t.closeup.card}</p>
+          {onDelete && !selection && <CardDelete name={name} onDelete={onDelete} />}
+        </>
+      ) : (
+        item.status === 'error' && item.error && <p className="card-note error-text">{item.error.message}</p>
+      )}
       {id && (
         <p className="card-note muted">
           {t.item.sureness(formatPercent(id.confidence, locale))}

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { ConditionCheck, Identification } from '@gc/shared';
 import { z } from 'zod';
 import { AppError } from './errors.js';
+import { type FoundObjects, normaliseObjects } from './objects.js';
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -51,6 +52,7 @@ export interface ListingText {
 export interface Skills {
   appraise: Skill<Identification>;
   group: Skill<PhotoGroup[]>;
+  objects: Skill<FoundObjects>;
   listing: Skill<ListingText>;
 }
 
@@ -58,6 +60,7 @@ export function loadSkills(dir: string): Skills {
   return {
     appraise: loadSkill(dir, 'appraise-item', normaliseIdentification),
     group: loadSkill(dir, 'group-photos', (raw: { groups: PhotoGroup[] }) => raw.groups),
+    objects: loadSkill(dir, 'find-objects', normaliseObjects),
     listing: loadSkill(dir, 'write-listing', (raw: ListingText) => ({
       title: clip(raw.title, 500),
       description: raw.description.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim(),

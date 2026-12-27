@@ -15,7 +15,7 @@ import {
   type Valuation,
 } from '@gc/shared';
 import { transport, type EventStream } from '../api';
-import { enhancedPicture, sampleItems } from './samples';
+import { enhancedPicture, objectItems, sampleItems, sampleOverview } from './samples';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -59,7 +59,7 @@ function revalue(item: Item): Valuation | undefined {
 }
 
 export function installMock(): void {
-  let items: Item[] = sampleItems();
+  let items: Item[] = [...objectItems(sampleOverview), ...sampleItems()];
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
   const language = new URLSearchParams(location.search).get('lang');
   if (language === 'en' || language === 'de') settings.language = language;
@@ -86,6 +86,28 @@ export function installMock(): void {
     return queued({ ...first!, photos: list.flatMap((i) => i.photos) });
   };
 
+  /** Pretend the photo shows several things, unless its name says "single" (or it is the sample mug). */
+  const findObjects = (item: Item): Item[] => {
+    if (item.id === 'red' || item.originalName.includes('single')) return [queued(item)];
+    remove(item.id);
+    return objectItems({
+      groupId: `group-${++counter}`,
+      batchId: item.batchId,
+      createdAt: item.createdAt,
+      image: item.photos[0]!.imageUrl,
+      fromPhoto: item.originalName,
+    }).map(store);
+  };
+  const lookForObjects = (list: Item[]) => {
+    for (const item of list) {
+      store({ ...item, status: 'grouping' });
+      setTimeout(() => {
+        const current = items.find((i) => i.id === item.id);
+        if (current) findObjects(current);
+      }, 3000);
+    }
+  };
+
   transport.events = () => {
     const stream: EventStream = { onopen: null, onmessage: null, onerror: null, readyState: 1, close: () => void streams.delete(stream) };
     streams.add(stream);
@@ -106,7 +128,8 @@ export function installMock(): void {
 
     const batch = path.match(/^\/api\/batches\/([^/]+)\/process$/)?.[1];
     if (batch) {
-      const { grouping } = body as ProcessBatchRequest;
+      const { grouping, findObjects: find = true } = body as ProcessBatchRequest;
+      const single = (list: Item[]) => (find ? lookForObjects(list) : list.forEach(queued));
       const waiting = items.filter((i) => i.batchId === decodeURIComponent(batch) && i.status === 'waiting');
       if (grouping === 'together' && waiting.length) merge(waiting);
       else if (grouping === 'auto' && waiting.length > 1) {
@@ -115,9 +138,9 @@ export function installMock(): void {
           // Pretend the first two photos show the same thing.
           const sorting = items.filter((i) => waiting.some((w) => w.id === i.id));
           merge(sorting.slice(0, 2));
-          sorting.slice(2).forEach(queued);
+          single(sorting.slice(2));
         }, 4000);
-      } else waiting.forEach(queued);
+      } else single(waiting);
       return json(items.filter((i) => i.batchId === decodeURIComponent(batch)));
     }
 
@@ -153,7 +176,7 @@ export function installMock(): void {
       return list.length < 2 ? fail(400, 'invalid', 'Pick at least two items') : json(merge(list));
     }
 
-    const [, id, action, photoId] = path.match(/^\/api\/items\/([^/]+)(?:\/(retry|split|listing|photos\/([^/]+)\/enhance))?$/) ?? [];
+    const [, id, action, photoId] = path.match(/^\/api\/items\/([^/]+)(?:\/(retry|split|objects|listing|photos\/([^/]+)\/enhance))?$/) ?? [];
     const item = items.find((i) => i.id === id);
     if (!item) return fail(404, 'not-found', 'Item not found');
     if (method === 'DELETE') {
@@ -161,6 +184,12 @@ export function installMock(): void {
       return new Response(null, { status: 204 });
     }
     if (action === 'retry') return json(queued(item));
+    if (action === 'objects') {
+      if (item.photos.length > 1) return fail(409, 'conflict', 'The item has several photos');
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      // Unchanged when only one object is found.
+      return json(item.id === 'red' || item.originalName.includes('single') ? [item] : findObjects(item));
+    }
     if (action === 'split') {
       const { photoIds } = body as SplitRequest;
       const moved = item.photos.filter((p) => photoIds.includes(p.id));

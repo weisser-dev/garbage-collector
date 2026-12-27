@@ -78,7 +78,7 @@ const patchSchema = z.object({
   photoOrder: z.array(id).min(1).max(1000).optional(),
 });
 
-const processSchema = z.object({ grouping: z.enum(['auto', 'separate', 'together']) });
+const processSchema = z.object({ grouping: z.enum(['auto', 'separate', 'together']), findObjects: z.boolean().default(true) });
 const mergeSchema = z.object({ ids: z.array(id).min(2).max(200) });
 const splitSchema = z.object({ photoIds: z.array(id).min(1).max(1000) });
 const listingSchema = z.object({ regenerate: z.boolean().optional() });
@@ -248,9 +248,11 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   app.patch<{ Params: { id: string } }>('/api/items/:id', async (req) => {
     return pipeline.patch(req.params.id, parseBody(patchSchema, req.body, 'invalid_patch'));
   });
-  app.post<{ Params: { batchId: string } }>('/api/batches/:batchId/process', async (req) =>
-    pipeline.processBatch(req.params.batchId, parseBody(processSchema, req.body, 'invalid_request').grouping),
-  );
+  app.post<{ Params: { batchId: string } }>('/api/batches/:batchId/process', async (req) => {
+    const { grouping, findObjects } = parseBody(processSchema, req.body, 'invalid_request');
+    return pipeline.processBatch(req.params.batchId, grouping, findObjects);
+  });
+  app.post<{ Params: { id: string } }>('/api/items/:id/objects', async (req) => pipeline.findObjects(req.params.id));
   app.post('/api/items/merge', async (req) => pipeline.merge(parseBody(mergeSchema, req.body, 'invalid_merge').ids));
   app.post<{ Params: { id: string } }>('/api/items/:id/split', async (req) =>
     pipeline.split(req.params.id, parseBody(splitSchema, req.body, 'invalid_split').photoIds),

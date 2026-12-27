@@ -21,7 +21,7 @@ function Preview({ entry }: { entry: QueueEntry }) {
 
 export function Capture({ queue }: { queue: UploadQueue }) {
   const { t } = useI18n();
-  const { drafts, grouping, entries, sent, total, persisted } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
+  const { drafts, grouping, findObjects, entries, sent, total, persisted } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   const [skipped, setSkipped] = useState(0);
   const [dragging, setDragging] = useState(false);
   const camera = useRef<HTMLInputElement>(null);
@@ -119,6 +119,15 @@ export function Capture({ queue }: { queue: UploadQueue }) {
               </label>
             ))}
           </fieldset>
+          {grouping !== 'together' && (
+            <label className="check find-objects">
+              <input type="checkbox" role="switch" checked={findObjects} onChange={(e) => void queue.setFindObjects(e.target.checked)} />
+              <span>
+                <strong>{t.capture.findObjects.label}</strong>
+                <small className="muted">{t.capture.findObjects.hint}</small>
+              </span>
+            </label>
+          )}
           <button type="button" className="button button-primary button-big" onClick={() => void queue.send()}>
             {t.capture.send(drafts.length)}
           </button>

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { Settings, Verdict } from '@gc/shared';
+import type { Item, Settings, Verdict } from '@gc/shared';
 import { api, HttpError, isUnreachable } from '../api';
 import { thresholdOf } from '../explain';
 import type { UploadQueue } from '../queue/queue';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPrice, isBusy, selectItems, summarize, verdictOf, type SortKey } from '../format';
+import { formatNumber, formatPrice, groupByPhoto, isBusy, needsCloseup, selectItems, summarize, verdictOf, type SortKey } from '../format';
 import { ItemCard, itemName } from '../components/ItemCard';
 import { VerdictIcon } from '../components/Icons';
 import { Loading, Notice, Unreachable } from '../components/Notice';
@@ -27,7 +27,7 @@ function Announcer({ state }: { state: ItemsState }) {
     for (const item of state.items) {
       if (isBusy(item)) busy.current.add(item.id);
       else if (busy.current.delete(item.id)) {
-        const label = item.status === 'error' ? t.status.error : t.verdict[verdictOf(item)];
+        const label = needsCloseup(item) ? t.closeup.title : item.status === 'error' ? t.status.error : t.verdict[verdictOf(item)];
         setMessage(t.results.changed(itemName(item, t.item.unnamed), label));
       }
     }
@@ -91,6 +91,33 @@ export function Results({ state, view, onView, queue, settings }: Props) {
     setPicked(null);
     setConfirming(false);
   };
+
+  const remove = (id: string) =>
+    attempt(async () => {
+      await api.deleteItem(id);
+      state.drop(id);
+    });
+
+  const card = (item: Item) => (
+    <li key={item.id}>
+      <ItemCard
+        item={item}
+        onDelete={() => void remove(item.id)}
+        selection={
+          picked
+            ? {
+                selected: picked.includes(item.id),
+                disabled: item.status === 'grouping',
+                toggle: () => {
+                  setConfirming(false);
+                  setPicked(picked.includes(item.id) ? picked.filter((id) => id !== item.id) : [...picked, item.id]);
+                },
+              }
+            : undefined
+        }
+      />
+    </li>
+  );
 
   const merge = () =>
     attempt(async () => {
@@ -181,25 +208,23 @@ export function Results({ state, view, onView, queue, settings }: Props) {
             <p className="empty muted">{t.results.noMatch}</p>
           ) : (
             <ul className="cards">
-              {shown.map((item) => (
-                <li key={item.id}>
-                  <ItemCard
-                    item={item}
-                    selection={
-                      picked
-                        ? {
-                            selected: picked.includes(item.id),
-                            disabled: item.status === 'grouping',
-                            toggle: () => {
-                              setConfirming(false);
-                              setPicked(picked.includes(item.id) ? picked.filter((id) => id !== item.id) : [...picked, item.id]);
-                            },
-                          }
-                        : undefined
-                    }
-                  />
-                </li>
-              ))}
+              {groupByPhoto(shown).map((entry) => {
+                if (!('items' in entry)) return card(entry);
+                // The cut-out comes first, the shared overview second.
+                const overview = entry.items.find((i) => i.photos.length > 1)?.photos[1];
+                const title = t.results.groupTitle(entry.items.length);
+                return (
+                  <li key={entry.groupId} className="card-group">
+                    <div className="card-group-head">
+                      {overview && <img src={overview.thumbUrl} alt="" loading="lazy" width="48" height="48" />}
+                      <h2>{title}</h2>
+                    </div>
+                    <ul className="cards" aria-label={title}>
+                      {entry.items.map(card)}
+                    </ul>
+                  </li>
+                );
+              })}
             </ul>
           )}
 

@@ -21,7 +21,7 @@ function fakeSource(search: PriceSource['search']): PriceSource {
 }
 
 const MOCK = { provider: 'mock' as const };
-const MOCK_AI = { identify: MOCK, escalation: { to: MOCK }, grouping: MOCK, text: MOCK, relevance: MOCK };
+const MOCK_AI = { identify: MOCK, escalation: { to: MOCK }, grouping: MOCK, objects: MOCK, text: MOCK, relevance: MOCK };
 
 async function start(opts: { dataDir?: string; webDir?: string; search?: PriceSource['search']; providers?: Provider[] } = {}) {
   const dataDir = opts.dataDir ?? tempDir();

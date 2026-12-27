@@ -247,7 +247,11 @@ describe('relevance check', () => {
     const settings: Settings = structuredClone(DEFAULT_SETTINGS);
     settings.ai.relevance = { provider: 'ollama' };
     expect(await providers.judgeRelevance(skill.parse(valid), list, settings, signal)).toEqual({ 'https://example.test/1': 'wanted' });
-    expect(JSON.parse(bodies[0]!.messages[1]!.content).listings).toHaveLength(2);
+    const sent = JSON.parse(bodies[0]!.messages[1]!.content);
+    expect(sent.listings).toHaveLength(2);
+    expect(sent.item).not.toHaveProperty('pieces');
+    await providers.judgeRelevance(skill.parse(valid), list, settings, signal, 6);
+    expect(JSON.parse(bodies.pop()!.messages[1]!.content).item.pieces).toBe(6);
     settings.ai.relevance = { provider: 'mock' };
     expect(await providers.judgeRelevance(skill.parse(valid), list, settings, signal)).toEqual({});
     expect(bodies).toHaveLength(1);

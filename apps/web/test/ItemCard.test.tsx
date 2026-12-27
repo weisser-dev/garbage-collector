@@ -48,7 +48,7 @@ describe('item card', () => {
   it.each([
     ['pricing', 'Looking up prices …'],
     ['waiting', 'Not started yet'],
-    ['grouping', 'Sorting photos …'],
+    ['grouping', 'Looking at the photos …'],
   ])('names the %s state', (id, label) => {
     show(id);
     expect(screen.getByText(label)).toBeTruthy();

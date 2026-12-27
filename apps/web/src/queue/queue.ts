@@ -15,6 +15,8 @@ export interface QueuedPhoto {
 export interface BatchRecord {
   id: string;
   grouping: Grouping;
+  /** Look for several objects in single photos. Missing in records stored by an older version: on. */
+  findObjects?: boolean;
   /** false while the user is still collecting photos. */
   sealed: boolean;
   uploaded: number;
@@ -53,6 +55,7 @@ export interface QueueSnapshot {
   /** Photos collected but not sent yet. */
   drafts: QueueEntry[];
   grouping: Grouping;
+  findObjects: boolean;
   /** Photos on their way to the server. */
   entries: QueueEntry[];
   /** Photos uploaded and photos sent since the queue was last empty. */
@@ -75,7 +78,10 @@ export interface QueueOptions {
 
 export const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-const emptySnapshot: QueueSnapshot = { drafts: [], grouping: 'auto', entries: [], sent: 0, total: 0, persisted: true, openBatches: [] };
+const emptySnapshot: QueueSnapshot = { drafts: [], grouping: 'auto', findObjects: true, entries: [], sent: 0, total: 0, persisted: true, openBatches: [] };
+
+/** "All photos show one thing" rules the search out, even when a lone photo is then sent as "separate". */
+const findsObjects = (chosen: Grouping, batch: BatchRecord | undefined) => chosen !== 'together' && (batch?.findObjects ?? true);
 
 /**
  * Every photo is stored on the device first and removed only after the server has
@@ -86,6 +92,7 @@ export class UploadQueue {
   private entries: QueueEntry[] = [];
   private batches = new Map<string, BatchRecord>();
   private grouping: Grouping = 'auto';
+  private findObjects = true;
   private sent = 0;
   private total = 0;
   private persisted = true;
@@ -124,6 +131,7 @@ export class UploadQueue {
         if (batch.sealed) this.total += 1;
       }
       this.grouping = this.draftBatch()?.grouping ?? 'auto';
+      this.findObjects = this.draftBatch()?.findObjects ?? true;
       this.emit();
     })();
     return this.loaded;
@@ -134,7 +142,7 @@ export class UploadQueue {
     await this.load();
     let batch = this.draftBatch();
     if (!batch) {
-      batch = { id: newId(), grouping: this.grouping, sealed: false, uploaded: 0 };
+      batch = { id: newId(), grouping: this.grouping, findObjects: this.findObjects, sealed: false, uploaded: 0 };
       await this.saveBatch(batch);
     }
     for (const file of files) {
@@ -156,6 +164,13 @@ export class UploadQueue {
     if (batch) await this.saveBatch({ ...batch, grouping });
   }
 
+  async setFindObjects(findObjects: boolean): Promise<void> {
+    this.findObjects = findObjects;
+    const batch = this.draftBatch();
+    this.emit();
+    if (batch) await this.saveBatch({ ...batch, findObjects });
+  }
+
   /** Send the collected photos. */
   async send(): Promise<void> {
     await this.load();
@@ -173,6 +188,7 @@ export class UploadQueue {
       }
     }
     this.grouping = 'auto';
+    this.findObjects = true;
     this.emit();
     await this.flush();
   }
@@ -217,7 +233,9 @@ export class UploadQueue {
   async startBatch(batchId: string, fallback: Grouping): Promise<void> {
     await this.load();
     if (this.entries.some((e) => e.batchId === batchId)) return this.retry();
-    await this.process(batchId, this.batches.get(batchId)?.grouping ?? fallback);
+    const batch = this.batches.get(batchId);
+    const grouping = batch?.grouping ?? fallback;
+    await this.process(batchId, grouping, findsObjects(grouping, batch));
     await this.dropBatch(batchId);
   }
 
@@ -260,7 +278,7 @@ export class UploadQueue {
       if (ready.uploaded > 0) {
         try {
           // One photo needs no sorting, so no model is asked for it.
-          await this.process(ready.id, ready.uploaded === 1 ? 'separate' : ready.grouping);
+          await this.process(ready.id, ready.uploaded === 1 ? 'separate' : ready.grouping, findsObjects(ready.grouping, ready));
         } catch (error) {
           // Try again later unless the server refused; then the items offer a manual start.
           if (!(error instanceof HttpError && error.status >= 400 && error.status < 500)) return;
@@ -270,11 +288,11 @@ export class UploadQueue {
     }
   }
 
-  private async process(batchId: string, grouping: Grouping): Promise<void> {
+  private async process(batchId: string, grouping: Grouping, findObjects: boolean): Promise<void> {
     const response = await this.options.fetch(`/api/batches/${encodeURIComponent(batchId)}/process`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ grouping } satisfies ProcessBatchRequest),
+      body: JSON.stringify({ grouping, findObjects } satisfies ProcessBatchRequest),
     });
     if (!response.ok) throw await readError(response);
     this.options.onProcessed?.((await response.json()) as Item[]);
@@ -338,6 +356,7 @@ export class UploadQueue {
     this.snapshot = {
       drafts: copies.filter((e) => e.state === 'draft'),
       grouping: this.grouping,
+      findObjects: this.findObjects,
       entries: copies.filter((e) => e.state !== 'draft'),
       sent: this.sent,
       total: this.total,

@@ -24,6 +24,9 @@ them. They are also everything you know. An ad that promises more than that caus
   "voll funktionsfähig".
 - "neu", "neuwertig" or "wie neu" only if `condition` is "new". Use the condition notes for wear and damage.
 - `brand` or `model` missing, or `confidence` below 0.6: do not name them as certain; describe the object instead.
+- `oneOfSeveralInPhoto`, if present: one of the ad's photos also shows other things. Offer only the item described by
+  the facts (`pieces` is the number of pieces in the lot), describe nothing else, and add one short line that the other
+  things in the photo are not part of the offer.
 - No invented story, no pressure ("nur heute"), no superlatives, no emojis.
 - No price in the text, no names, addresses or phone numbers, no shipping promise, no legal clauses.
 

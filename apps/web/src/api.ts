@@ -63,6 +63,8 @@ export const api = {
   items: () => request<Item[]>('/api/items'),
   item: (id: string) => request<Item>(item(id)),
   patchItem: (id: string, patch: ItemPatch) => request<Item>(item(id), 'PATCH', patch),
+  /** Can take up to two minutes. */
+  findObjects: (id: string) => request<Item[]>(`${item(id)}/objects`, 'POST'),
   retryItem: (id: string) => request<Item>(`${item(id)}/retry`, 'POST'),
   deleteItem: (id: string) => request<void>(item(id), 'DELETE'),
   mergeItems: (body: MergeRequest) => request<Item>('/api/items/merge', 'POST', body),

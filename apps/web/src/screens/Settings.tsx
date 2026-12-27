@@ -6,7 +6,7 @@ import { languages, useI18n } from '../i18n';
 import { Loading, Notice, Unreachable } from '../components/Notice';
 
 /** The services that are selected somewhere, so their problems are shown next to the choice. */
-const chosen = (ai: Settings['ai']) => [ai.identify, ai.escalation.to, ai.grouping, ai.relevance, ai.text].map((c) => c.provider);
+const chosen = (ai: Settings['ai']) => [ai.identify, ai.escalation.to, ai.grouping, ai.objects, ai.relevance, ai.text].map((c) => c.provider);
 const claudeModels = ['haiku', 'sonnet', 'opus'];
 
 /** Number fields are edited as text so that they can be empty while typing. */
@@ -18,6 +18,7 @@ const numberFields = {
   delaySeconds: (s: Settings) => s.sources.kleinanzeigen.minDelayMs / 1000,
   cacheHours: (s: Settings) => s.sources.kleinanzeigen.cacheHours,
   escalationPct: (s: Settings) => Math.round(s.ai.escalation.belowConfidence * 100),
+  maxObjects: (s: Settings) => s.ai.maxObjectsPerPhoto,
 };
 type NumberKey = keyof typeof numberFields;
 
@@ -65,7 +66,9 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
     const invalid: NumberKey[] = [];
     for (const key of Object.keys(numberFields) as NumberKey[]) {
       const n = Number(numbers[key].trim().replace(',', '.'));
-      if (numbers[key].trim() === '' || !(n >= 0) || (key === 'escalationPct' && n > 100)) invalid.push(key);
+      if (numbers[key].trim() === '' || !(n >= 0) || (key === 'escalationPct' && n > 100) || (key === 'maxObjects' && !(Number.isInteger(n) && n >= 2 && n <= 60))) {
+        invalid.push(key);
+      }
       parsed[key] = n;
     }
     setBad(invalid);
@@ -79,7 +82,11 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
         shippingEur: parsed.shippingEur,
         yellowBandPct: parsed.yellowBandPct,
         undercutEur: parsed.undercutEur,
-        ai: { ...draft.ai, escalation: { ...draft.ai.escalation, belowConfidence: parsed.escalationPct / 100 } },
+        ai: {
+          ...draft.ai,
+          maxObjectsPerPhoto: parsed.maxObjects,
+          escalation: { ...draft.ai.escalation, belowConfidence: parsed.escalationPct / 100 },
+        },
         sources: {
           ...draft.sources,
           kleinanzeigen: {
@@ -221,6 +228,8 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
           </div>
         )}
         {model(t.settings.taskGrouping, draft.ai.grouping, (grouping) => ai({ grouping }), { vision: true })}
+        {model(t.settings.taskObjects, draft.ai.objects, (objects) => ai({ objects }), { vision: true })}
+        {number('maxObjects', t.settings.maxObjects, t.settings.maxObjectsHint)}
         {model(t.settings.taskText, draft.ai.text, (text) => ai({ text }))}
         {model(t.settings.taskRelevance, draft.ai.relevance, (relevance) => ai({ relevance }), { skip: true })}
         {providers.some((p) => !p.available && !uses(p.id)) && (

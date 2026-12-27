@@ -48,6 +48,35 @@ export function selectItems(items: Item[], filter: Verdict | 'all', minPrice: nu
   });
 }
 
+export const needsCloseup = (item: Item) => item.status === 'error' && item.error?.code === 'needs_closeup';
+
+/** Items cut out of the same overview photo. */
+export interface PhotoGroup {
+  groupId: string;
+  items: Item[];
+}
+
+/**
+ * Pull the items of one overview photo together, at the place of the first of them; the order inside stays.
+ * A lone member (the others filtered out or deleted) is listed like any other item.
+ */
+export function groupByPhoto(items: Item[]): (Item | PhotoGroup)[] {
+  const groups = new Map<string, Item[]>();
+  for (const item of items) {
+    const key = item.focus?.groupId;
+    if (key === undefined) continue;
+    const members = groups.get(key);
+    if (members) members.push(item);
+    else groups.set(key, [item]);
+  }
+  return items.flatMap((item): (Item | PhotoGroup)[] => {
+    const groupId = item.focus?.groupId;
+    const members = groupId === undefined ? undefined : groups.get(groupId)!;
+    if (!members || members.length < 2) return [item];
+    return members[0] === item ? [{ groupId: groupId!, items: members }] : [];
+  });
+}
+
 export function summarize(items: Item[]) {
   const counts: Record<Verdict, number> = { green: 0, yellow: 0, red: 0, unknown: 0 };
   let greenSum = 0;

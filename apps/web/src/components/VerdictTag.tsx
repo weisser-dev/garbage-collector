@@ -1,7 +1,7 @@
 import type { Item } from '@gc/shared';
 import { useI18n } from '../i18n';
-import { isBusy, verdictOf } from '../format';
-import { PauseIcon, VerdictIcon } from './Icons';
+import { isBusy, needsCloseup, verdictOf } from '../format';
+import { CameraIcon, PauseIcon, VerdictIcon } from './Icons';
 
 /** The luggage-tag label: verdict when finished, progress or failure before that. */
 export function VerdictTag({ item }: { item: Item }) {
@@ -19,6 +19,14 @@ export function VerdictTag({ item }: { item: Item }) {
       <span className="tag tag-unknown">
         <PauseIcon />
         {t.status.waiting}
+      </span>
+    );
+  }
+  if (needsCloseup(item)) {
+    return (
+      <span className="tag tag-unknown">
+        <CameraIcon />
+        {t.closeup.tag}
       </span>
     );
   }

@@ -1,0 +1,54 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["objects", "truncated"],
+  "properties": {
+    "objects": {
+      "type": "array",
+      "description": "One entry per separately sellable object, in reading order; objects mostly cut off by the edge of the picture last.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "clear", "pieces", "position", "box"],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Short German label, e.g. \"Buch: Ganghofer, Die Martinsklause\". Only text that is readable."
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "false when the object is too dark, blurred, hidden or cut off to name it; for a book, when the title is not completely readable."
+          },
+          "pieces": { "type": "integer", "description": "Number of pieces of a lot that is sold together, otherwise 1." },
+          "position": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["de", "en"],
+            "properties": {
+              "de": { "type": "string", "description": "Short German phrase: where it is in the photo." },
+              "en": { "type": "string", "description": "The same phrase in English." }
+            }
+          },
+          "box": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["left", "top", "right", "bottom"],
+                "properties": {
+                  "left": { "type": "number", "description": "Left edge, fraction of the photo's width, 0 to 1." },
+                  "top": { "type": "number", "description": "Top edge, fraction of the photo's height, 0 to 1." },
+                  "right": { "type": "number", "description": "Right edge, fraction of the width." },
+                  "bottom": { "type": "number", "description": "Bottom edge, fraction of the height." }
+                }
+              },
+              { "type": "null" }
+            ],
+            "description": "Smallest rectangle around the whole object. Null only if it cannot be placed."
+          }
+        }
+      }
+    },
+    "truncated": { "type": "boolean", "description": "true if the photo shows more objects than the maximum allowed." }
+  }
+}

@@ -1,8 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { Condition, Identification, Item, ManualEntry, SourceResult } from '@gc/shared';
 import { api, HttpError, isUnreachable } from '../api';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPercent, formatPrice, isBusy, priceOf, verdictOf } from '../format';
+import { formatNumber, formatPercent, formatPrice, isBusy, needsCloseup, priceOf, verdictOf } from '../format';
 import { decidedBy, explainValuation } from '../explain';
 import { itemName } from '../components/ItemCard';
 import { VerdictTag } from '../components/VerdictTag';
@@ -207,18 +207,29 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
   const [writing, setWriting] = useState(false);
   const [listingProblem, setListingProblem] = useState('');
   const [splitId, setSplitId] = useState('');
+  const [finding, setFinding] = useState(false);
+  const [onlyOne, setOnlyOne] = useState(false);
   const { apply, phase } = state;
   const known = item !== undefined;
+  /** The item was here and vanished: merged away or replaced by one item per object. */
+  const wasKnown = useRef(false);
+  if (known) wasKnown.current = true;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => void (mounted.current = false);
+  }, []);
 
   // A direct link may point at an item the list has not delivered.
   useEffect(() => {
-    if (known || phase === 'loading') return;
+    // While the search runs, the server removes the item before it answers with the replacements.
+    if (known || finding || phase === 'loading') return;
     setMissing('no');
     api.item(id).then(
       (found) => apply([found]),
       (error) => setMissing(isUnreachable(error) ? 'unreachable' : 'gone'),
     );
-  }, [id, known, phase, apply, attempt]);
+  }, [id, known, finding, phase, apply, attempt]);
 
   const back = (
     <a className="back" href="#/results">
@@ -227,11 +238,26 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
     </a>
   );
 
+  const progress = (
+    <p className="notice notice-info" role="status">
+      <span className="spinner" aria-hidden="true" /> {t.objects.running}
+    </p>
+  );
+
   if (!item) {
     return (
       <>
         {back}
-        {missing === 'gone' ? (
+        {finding ? (
+          progress
+        ) : missing === 'gone' && wasKnown.current ? (
+          <div className="empty" role="status">
+            <p>{t.detail.replaced}</p>
+            <a className="button button-primary" href="#/results">
+              {t.detail.toResults}
+            </a>
+          </div>
+        ) : missing === 'gone' ? (
           <p className="empty">{t.detail.notFound}</p>
         ) : missing === 'unreachable' ? (
           <Unreachable onRetry={() => setAttempt((a) => a + 1)} />
@@ -265,6 +291,29 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
     }
   };
 
+  const findObjects = async () => {
+    setFinding(true);
+    setOnlyOne(false);
+    setProblem('');
+    try {
+      const result = await api.findObjects(item.id);
+      apply(result);
+      if (result.length === 1 && result[0]!.id === item.id) {
+        setOnlyOne(true);
+      } else {
+        if (!result.some((i) => i.id === item.id)) state.drop(item.id);
+        state.reload();
+        // Whoever left this screen in the meantime stays where they are.
+        if (mounted.current) window.location.hash = '#/results';
+      }
+    } catch (error) {
+      setProblem(error instanceof HttpError && !isUnreachable(error) ? t.common.requestFailed(error.message) : t.common.unreachable);
+      state.reload();
+    } finally {
+      setFinding(false);
+    }
+  };
+
   const write = async (regenerate: boolean) => {
     setWriting(true);
     setListingProblem('');
@@ -289,8 +338,24 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
   const price = priceOf(item);
   const ready = item.status === 'done' && ident !== undefined;
   const verdict = verdictOf(item);
-  const locked = busy || isBusy(item) || item.status === 'waiting';
+  const locked = busy || finding || isBusy(item) || item.status === 'waiting';
   const who = decidedBy(item, t, locale);
+  const closeup = needsCloseup(item);
+  const focus = item.focus;
+  const canFind = !focus && !closeup && item.photos.length === 1 && (item.status === 'done' || item.status === 'error');
+
+  const deleteButtons = (
+    <>
+      <button type="button" className="button button-danger" disabled={busy} onClick={() => void remove()}>
+        {confirming ? t.detail.deleteConfirm : t.detail.delete}
+      </button>
+      {confirming && (
+        <button type="button" className="button button-quiet" onClick={() => setConfirming(false)}>
+          {t.common.cancel}
+        </button>
+      )}
+    </>
+  );
 
   return (
     <>
@@ -300,28 +365,32 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
           <Notice tone="error">{problem}</Notice>
         </div>
       )}
-      <div className="listing-top">
-        <button
-          type="button"
-          className={`button button-big${verdict === 'green' || verdict === 'yellow' ? ' button-primary' : ''}`}
-          disabled={writing || (!item.listing && !ready)}
-          aria-expanded={item.listing ? open : undefined}
-          onClick={onListingButton}
-        >
-          {writing ? <span className="spinner" aria-hidden="true" /> : <PencilIcon />}
-          {!item.listing ? t.listing.create : open ? t.listing.hide : t.listing.show}
-        </button>
-        <div aria-live="polite">
-          {writing && <p className="muted">{t.listing.writing}</p>}
-          {!item.listing && !ready && <p className="muted">{t.listing.notReady}</p>}
-        </div>
-        {listingProblem && (
-          <Notice tone="error">
-            {listingProblem} {t.listing.failedHint} <a href="#/settings">{t.nav.settings}</a>
-          </Notice>
-        )}
-      </div>
-      {item.listing && open && <ListingBlock key={item.id} item={item} run={run} writing={writing} onRewrite={() => void write(true)} />}
+      {!closeup && (
+        <>
+          <div className="listing-top">
+            <button
+              type="button"
+              className={`button button-big${verdict === 'green' || verdict === 'yellow' ? ' button-primary' : ''}`}
+              disabled={writing || (!item.listing && !ready)}
+              aria-expanded={item.listing ? open : undefined}
+              onClick={onListingButton}
+            >
+              {writing ? <span className="spinner" aria-hidden="true" /> : <PencilIcon />}
+              {!item.listing ? t.listing.create : open ? t.listing.hide : t.listing.show}
+            </button>
+            <div aria-live="polite">
+              {writing && <p className="muted">{t.listing.writing}</p>}
+              {!item.listing && !ready && <p className="muted">{t.listing.notReady}</p>}
+            </div>
+            {listingProblem && (
+              <Notice tone="error">
+                {listingProblem} {t.listing.failedHint} <a href="#/settings">{t.nav.settings}</a>
+              </Notice>
+            )}
+          </div>
+          {item.listing && open && <ListingBlock key={item.id} item={item} run={run} writing={writing} onRewrite={() => void write(true)} />}
+        </>
+      )}
 
       <header className="detail-head">
         <h1>{name}</h1>
@@ -332,6 +401,18 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
         </div>
       </header>
       {item.groupingNote && <Notice>{item.groupingNote}</Notice>}
+      {closeup && (
+        <section className="panel closeup">
+          <h2>{t.closeup.title}</h2>
+          <p>{t.closeup.explain}</p>
+          <div className="detail-actions">
+            {deleteButtons}
+            <button type="button" className="button button-quiet" disabled={locked} onClick={() => void run(() => api.retryItem(item.id))}>
+              {t.detail.rerun}
+            </button>
+          </div>
+        </section>
+      )}
       {splitId && (
         <Notice>
           {t.photos.splitDone} <a href={`#/results/${encodeURIComponent(splitId)}`}>{t.photos.splitOpen}</a>
@@ -350,6 +431,17 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
           <QuickCheck item={item} run={run} disabled={isBusy(item) || item.status === 'waiting'} />
         </div>
         <div className="detail-about">
+          {focus && (
+            <div className="focus-info">
+              <p>
+                <strong>{t.detail.position}:</strong> {focus.position[language]}
+                {focus.pieces > 1 && <> · {t.item.pieces(focus.pieces)}</>}
+              </p>
+              <p className="muted">
+                {t.item.fromPhoto(focus.fromPhoto, focus.ofTotal)}. {t.detail.overviewHint}
+              </p>
+            </div>
+          )}
           <Gallery
             item={item}
             name={name}
@@ -360,7 +452,19 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
               setSplitId(items.find((i) => i.id !== item.id)?.id ?? '');
             }}
           />
-          {item.error && <Notice tone="error">{item.error.message}</Notice>}
+          {item.error && !closeup && <Notice tone="error">{item.error.message}</Notice>}
+          {(canFind || finding) && (
+            <div className="find-several">
+              {finding ? (
+                progress
+              ) : (
+                <button type="button" className="button" disabled={busy || writing} onClick={() => void findObjects()}>
+                  {t.objects.action}
+                </button>
+              )}
+              <div aria-live="polite">{onlyOne && <p className="muted">{t.objects.onlyOne}</p>}</div>
+            </div>
+          )}
           {ident && (
             <>
               <p>{ident.summary[language]}</p>
@@ -378,96 +482,91 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
           )}
         </div>
 
-        <div className="detail-prices">
-          {valuation && (
-            <section className="panel">
-              <dl className="facts">
-                <div className="fact-main">
-                  <dt>{t.item.realistic}</dt>
-                  <dd>{price === undefined ? <span className="muted">{t.item.noPrice}</span> : formatPrice(price, locale)}</dd>
-                </div>
-                {price !== undefined && (
-                  <>
-                    <div>
-                      <dt>{t.item.highest}</dt>
-                      <dd>{formatPrice(valuation.maxPriceEur, locale)}</dd>
-                    </div>
-                    <div>
-                      <dt>{t.item.lowest}</dt>
-                      <dd>{formatPrice(valuation.minPriceEur, locale)}</dd>
-                    </div>
-                    <div>
-                      <dt>{t.item.median}</dt>
-                      <dd>{formatPrice(valuation.medianPriceEur, locale)}</dd>
-                    </div>
-                    <div>
-                      <dt>{t.item.chance}</dt>
-                      <dd>{t.item.chanceLevel[valuation.saleChance]}</dd>
-                    </div>
-                  </>
-                )}
-                <div>
-                  <dt>{t.item.offers}</dt>
-                  <dd>{formatNumber(valuation.offerCount, locale)}</dd>
-                </div>
-              </dl>
-              {ident?.checks.length
-                ? null
-                : explainValuation(item, t, locale, language).map((line) => <p key={line}>{line}</p>)}
-              <p className="muted">
-                {t.item.threshold(formatPrice(valuation.effectiveThresholdEur, locale))}. {t.item.chanceHint}
-              </p>
-            </section>
-          )}
-
-          <section>
-            <h2>{t.detail.prices}</h2>
-            {item.sources.length === 0 && <p className="muted">{t.detail.noSources}</p>}
-            {item.sources.map((source) => (
-              <section className="panel" key={source.source}>
-                <header className="panel-head">
-                  <h3>{source.source === 'manual' ? t.detail.manualSource : brandNames[source.source]}</h3>
-                  <span className={`status status-${source.status}`}>{t.detail.sourceStatus[source.status]}</span>
-                </header>
+        {!closeup && (
+          <div className="detail-prices">
+            {valuation && (
+              <section className="panel">
+                <dl className="facts">
+                  <div className="fact-main">
+                    <dt>{t.item.realistic}</dt>
+                    <dd>{price === undefined ? <span className="muted">{t.item.noPrice}</span> : formatPrice(price, locale)}</dd>
+                  </div>
+                  {price !== undefined && (
+                    <>
+                      <div>
+                        <dt>{t.item.highest}</dt>
+                        <dd>{formatPrice(valuation.maxPriceEur, locale)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t.item.lowest}</dt>
+                        <dd>{formatPrice(valuation.minPriceEur, locale)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t.item.median}</dt>
+                        <dd>{formatPrice(valuation.medianPriceEur, locale)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t.item.chance}</dt>
+                        <dd>{t.item.chanceLevel[valuation.saleChance]}</dd>
+                      </div>
+                    </>
+                  )}
+                  <div>
+                    <dt>{t.item.offers}</dt>
+                    <dd>{formatNumber(valuation.offerCount, locale)}</dd>
+                  </div>
+                </dl>
+                {ident?.checks.length
+                  ? null
+                  : explainValuation(item, t, locale, language).map((line) => <p key={line}>{line}</p>)}
                 <p className="muted">
-                  {[
-                    source.totalOffers === undefined ? '' : t.detail.total(source.totalOffers),
-                    source.query ? t.detail.query(source.query) : '',
-                    source.fromCache ? t.detail.cached : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
+                  {t.item.threshold(formatPrice(valuation.effectiveThresholdEur, locale))}. {t.item.chanceHint}
                 </p>
-                {source.message && <p className="muted">{source.message}</p>}
-                {safeUrl(source.searchUrl) && (
-                  <a className="button button-small" href={source.searchUrl} target="_blank" rel="noopener noreferrer">
-                    {t.detail.openSearch}
-                    <ExternalIcon />
-                    <span className="visually-hidden"> ({t.detail.newTab})</span>
-                  </a>
-                )}
-                <Comparables itemId={item.id} source={source} run={run} busy={locked} />
               </section>
-            ))}
-          </section>
-
-          <ManualForm key={`manual-${item.id}`} item={item} run={run} busy={locked} />
-          <EditForm key={`edit-${item.id}`} item={item} run={run} busy={locked} />
-
-          <div className="detail-actions">
-            <button type="button" className="button" disabled={locked} onClick={() => void run(() => api.retryItem(item.id))}>
-              {t.detail.rerun}
-            </button>
-            <button type="button" className="button button-danger" disabled={busy} onClick={() => void remove()}>
-              {confirming ? t.detail.deleteConfirm : t.detail.delete}
-            </button>
-            {confirming && (
-              <button type="button" className="button button-quiet" onClick={() => setConfirming(false)}>
-                {t.common.cancel}
-              </button>
             )}
+
+            <section>
+              <h2>{t.detail.prices}</h2>
+              {item.sources.length === 0 && <p className="muted">{t.detail.noSources}</p>}
+              {item.sources.map((source) => (
+                <section className="panel" key={source.source}>
+                  <header className="panel-head">
+                    <h3>{source.source === 'manual' ? t.detail.manualSource : brandNames[source.source]}</h3>
+                    <span className={`status status-${source.status}`}>{t.detail.sourceStatus[source.status]}</span>
+                  </header>
+                  <p className="muted">
+                    {[
+                      source.totalOffers === undefined ? '' : t.detail.total(source.totalOffers),
+                      source.query ? t.detail.query(source.query) : '',
+                      source.fromCache ? t.detail.cached : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                  {source.message && <p className="muted">{source.message}</p>}
+                  {safeUrl(source.searchUrl) && (
+                    <a className="button button-small" href={source.searchUrl} target="_blank" rel="noopener noreferrer">
+                      {t.detail.openSearch}
+                      <ExternalIcon />
+                      <span className="visually-hidden"> ({t.detail.newTab})</span>
+                    </a>
+                  )}
+                  <Comparables itemId={item.id} source={source} run={run} busy={locked} />
+                </section>
+              ))}
+            </section>
+
+            <ManualForm key={`manual-${item.id}`} item={item} run={run} busy={locked} />
+            <EditForm key={`edit-${item.id}`} item={item} run={run} busy={locked} />
+
+            <div className="detail-actions">
+              <button type="button" className="button" disabled={locked} onClick={() => void run(() => api.retryItem(item.id))}>
+                {t.detail.rerun}
+              </button>
+              {deleteButtons}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </>
   );

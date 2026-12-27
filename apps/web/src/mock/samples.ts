@@ -112,6 +112,52 @@ function controllerItem(): Item {
   return item;
 }
 
+const spine = (colour: string) => picture('#d3c6b2', `<rect x="165" y="30" width="70" height="240" rx="6" fill="${colour}"/><rect x="175" y="60" width="50" height="60" fill="#e8e6e0"/>`);
+const shelf = picture(
+  '#d3c6b2',
+  ['#7a3b30', '#2f4a44', '#8a6a2a', '#44506b', '#5b3a55', '#3b3a36'].map((c, i) => `<rect x="${50 + i * 52}" y="${60 + (i % 3) * 12}" width="42" height="${190 - (i % 3) * 12}" fill="${c}"/>`).join('') +
+    '<rect x="30" y="250" width="340" height="16"/>',
+);
+
+export interface Overview {
+  /** Prefix of the item ids, also the groupId. */
+  groupId: string;
+  batchId: string;
+  createdAt: string;
+  image: string;
+  fromPhoto: string;
+}
+
+export const sampleOverview: Overview = { groupId: 'shelf', batchId: 'mock', createdAt: '2026-12-27T10:15:00.000Z', image: shelf, fromPhoto: 'IMG_regal.jpg' };
+
+/** What one overview photo of a shelf turns into: books, a lot of cups and one thing nobody could read. */
+export function objectItems(from: Overview): Item[] {
+  const objects = [
+    { label: 'Buch: Ganghofer, Die Martinsklause', position: { de: '2. Buchrücken von links', en: '2nd spine from the left' }, pieces: 1, cover: spine('#7a3b30'), found: priced('green', 0, shelf, 'Ganghofer: Die Martinsklause', 'Knaur', 'green', 26, 40) },
+    { label: 'Buch: Karl May, Winnetou I', position: { de: '3. Buchrücken von links', en: '3rd spine from the left' }, pieces: 1, cover: spine('#2f4a44'), found: priced('yellow', 0, shelf, 'Karl May: Winnetou I', 'Bamberg', 'yellow', 21, 30) },
+    { label: '6 Zinnbecher', position: { de: 'rechts auf dem unteren Brett', en: 'right end of the lower board' }, pieces: 6, cover: mug, found: priced('red', 0, shelf, 'Zinnbecher, 6 Stück', 'Zinn', 'red', 9, 25) },
+    { label: 'Buch mit unleserlichem Rücken', position: { de: 'ganz rechts, im Schatten', en: 'far right, in the shadow' }, pieces: 1, cover: spine('#3b3a36'), found: undefined },
+  ];
+  return objects.map(({ label, position, pieces, cover, found }, index) => {
+    const id = `${from.groupId}-${index + 1}`;
+    const photos = [photo(`${id}-cut`, cover), photo(`${id}-all`, from.image, from.fromPhoto)];
+    const base: Item = found ?? make(id, 0, cover, { status: 'error', error: { code: 'needs_closeup', message: 'The object could not be recognised.' } });
+    return {
+      ...base,
+      identification: base.identification && { ...base.identification, model: undefined },
+      id,
+      batchId: from.batchId,
+      createdAt: from.createdAt,
+      updatedAt: from.createdAt,
+      originalName: photos[0]!.originalName,
+      imageUrl: cover,
+      thumbUrl: cover,
+      photos,
+      focus: { label, position, pieces, fromPhoto: from.fromPhoto, groupId: from.groupId, ofTotal: objects.length },
+    };
+  });
+}
+
 export function sampleItems(): Item[] {
   return [
     ipodItem(),

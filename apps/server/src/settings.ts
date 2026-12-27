@@ -34,6 +34,8 @@ const settingsSchema = z.object({
     identify: providerChoice,
     escalation: z.object({ enabled: z.boolean(), belowConfidence: z.number().min(0).max(1), to: providerChoice }),
     grouping: providerChoice,
+    objects: providerChoice,
+    maxObjectsPerPhoto: z.number().int().min(2).max(60),
     text: providerChoice,
     relevance: providerChoice,
     ollamaUrl: httpUrl,
