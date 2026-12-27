@@ -35,6 +35,10 @@
  *   POST   /api/items/:id/listing          (body: ListingRequest) -> Item  (writes Item.listing with the text model;
  *                                          synchronous, may take up to a minute)
  *   POST   /api/items/:id/photos/:photoId/enhance  (body: EnhanceRequest) -> Item  (sets Photo.enhancedUrl)
+ *   POST   /api/items/:id/sales-image      -> Item  (an image model draws ONE clean sales picture of the object from
+ *                                          its photos and appends it to Item.salesImages; synchronous, up to five
+ *                                          minutes; 409 "image_model_unavailable" when no provider can do it)
+ *   DELETE /api/items/:id/sales-image/:imageId  -> Item
  *   GET    /api/items?batchId=...          -> Item[]  (newest first; all items when batchId is omitted)
  *   GET    /api/items/:id                  -> Item
  *   PATCH  /api/items/:id                  (body: ItemPatch) -> Item  (valuation is recomputed)
@@ -82,6 +86,18 @@ export interface Identification {
    * "Charging cable included?"; a cutlery set: "Complete?"). Empty when nothing of the kind matters.
    */
   checks: ConditionCheck[];
+  /**
+   * single: one thing. set: several pieces that are normally offered together as one lot (6 matching cups, a coffee
+   * service, volumes 1-6 of a series, a cutlery service). Missing in items stored by older versions = single.
+   */
+  kind?: 'single' | 'set';
+  /** Number of pieces of a set as far as the photos show; 1 for single. */
+  pieces?: number;
+  /**
+   * Only for sets whose pieces could also be sold one by one: 1 or 2 search queries for ONE piece (German, most
+   * specific first). Empty when splitting makes no sense (a pair of shoes, a board game, pot with its lid).
+   */
+  pieceSearchQueries?: string[];
 }
 
 export interface ConditionCheck {
@@ -183,6 +199,37 @@ export interface Valuation {
   adjustments: { checkId: string; pct: number }[];
   /** Ids of checks with ifNo "defective" that nobody answered: the price assumes a working item. */
   untestedCheckIds: string[];
+  /** Present for a set with pieceSearchQueries once single-piece offers were looked up. */
+  setComparison?: SetComparison;
+}
+
+/** Is the set worth more as one lot or sold piece by piece? Asking prices only, like everything else. */
+export interface SetComparison {
+  pieces: number;
+  /** Realistic price of the whole set (= Valuation.realisticPriceEur at the time). */
+  setPriceEur: number;
+  /** Realistic price of ONE piece (lowest relevant single-piece offer minus undercut), when offers were found. */
+  piecePriceEur?: number;
+  /** piecePriceEur * pieces. */
+  piecesTotalEur?: number;
+  /** Relevant single-piece offers the piece price rests on. */
+  pieceComparableCount: number;
+  /**
+   * set: the lot brings clearly more. pieces: piece by piece brings clearly more (at least 15 % and 3 EUR).
+   * similar: in between. unknown: no usable single-piece offers or no set price.
+   */
+  better: 'set' | 'pieces' | 'similar' | 'unknown';
+  /** true when one piece alone would be below the red limit of the threshold: many small listings that do not pay. */
+  pieceBelowThreshold?: boolean;
+}
+
+/** A picture drawn by an image model for the listing. It is NOT a photo: details and flaws may differ from the object. */
+export interface SalesImage {
+  id: string;
+  imageUrl: string;
+  thumbUrl: string;
+  generatedBy: { provider: ProviderId; model?: string };
+  createdAt: string;
 }
 
 export interface ManualEntry {
@@ -222,7 +269,11 @@ export interface Item {
   /** The user's answers to identification.checks, by check id. Missing = not answered. */
   checkAnswers: Record<string, CheckAnswer>;
   listing?: Listing;
+  /** Generated sales pictures, oldest first. */
+  salesImages?: SalesImage[];
   sources: SourceResult[];
+  /** Lookups for ONE piece of a set (Identification.pieceSearchQueries). Same shape and rules as sources. */
+  pieceSources?: SourceResult[];
   manual: ManualEntry[];
   valuation?: Valuation;
   /**
