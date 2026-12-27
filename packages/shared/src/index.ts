@@ -8,8 +8,24 @@
  *   PUT    /api/settings                   (body: Partial<Settings>, deep-merged) -> Settings
  *   GET    /api/providers                  -> ProviderInfo[]   (what is installed / configured on this host)
  *   GET    /api/sources                    -> SourceInfo[]     (price sources and whether they can run)
- *   POST   /api/items                      multipart/form-data, field "images" repeated, optional field "batchId"
- *                                          -> Item[]  (one item per image, status "queued")
+ *   POST   /api/items                      multipart/form-data, field "images" repeated, optional fields "batchId" and
+ *                                          "hold". Without hold: one item per image, status "queued" (processed at once).
+ *                                          With hold=1: one item per image, status "waiting", nothing is processed until
+ *                                          POST /api/batches/:batchId/process. Fields must come before the files.
+ *                                          -> Item[]
+ *   POST   /api/batches/:batchId/process   (body: ProcessBatchRequest) -> Item[]  (the items of the batch afterwards).
+ *                                          "separate": every waiting item is queued as it is. "together": all waiting
+ *                                          items become one item with all photos. "auto": the waiting items get status
+ *                                          "grouping", a model sorts the photos into objects, items are merged
+ *                                          accordingly (merged-away items are announced as "deleted" events) and queued.
+ *                                          If grouping fails the items are queued separately and Item.groupingNote says so.
+ *   POST   /api/items/merge                (body: MergeRequest) -> Item  (first id survives and gets all photos in the
+ *                                          given order; the others are deleted; the item is re-queued from the start)
+ *   POST   /api/items/:id/split            (body: SplitRequest) -> Item[]  (the named photos move to ONE new item in the
+ *                                          same batch; both items are re-queued; at least one photo must stay)
+ *   POST   /api/items/:id/listing          (body: ListingRequest) -> Item  (writes Item.listing with the text model;
+ *                                          synchronous, may take up to a minute)
+ *   POST   /api/items/:id/photos/:photoId/enhance  (body: EnhanceRequest) -> Item  (sets Photo.enhancedUrl)
  *   GET    /api/items?batchId=...          -> Item[]  (newest first; all items when batchId is omitted)
  *   GET    /api/items/:id                  -> Item
  *   PATCH  /api/items/:id                  (body: ItemPatch) -> Item  (valuation is recomputed)
@@ -17,7 +33,8 @@
  *   DELETE /api/items/:id                  -> 204
  *   GET    /api/events                     text/event-stream; each message: data: <ItemEvent as JSON>
  *   GET    /api/export.csv?batchId=...     text/csv
- *   GET    /media/<file>                   uploaded image and thumbnail files (Item.imageUrl / Item.thumbUrl)
+ *   GET    /media/<file>                   image files (Photo.imageUrl / thumbUrl / enhancedUrl); add ?download=1 for an
+ *                                          attachment response with a readable file name
  *
  * Errors: non-2xx with body ApiError.
  */
@@ -25,7 +42,9 @@
 export type ProviderId = 'claude-cli' | 'codex-cli' | 'ollama' | 'anthropic-api' | 'openai-compatible' | 'mock';
 export type SourceId = 'kleinanzeigen' | 'ebay' | 'manual';
 export type Verdict = 'red' | 'yellow' | 'green' | 'unknown';
-export type ItemStatus = 'queued' | 'identifying' | 'pricing' | 'done' | 'error';
+/** waiting: uploaded with hold, not processed yet. grouping: a model is sorting the photos of the batch into objects. */
+export type ItemStatus = 'waiting' | 'grouping' | 'queued' | 'identifying' | 'pricing' | 'done' | 'error';
+export type CheckAnswer = 'yes' | 'no' | 'unknown';
 export type Condition = 'new' | 'good' | 'used' | 'defective' | 'unknown';
 export type SaleChance = 'low' | 'medium' | 'high';
 export type Language = 'de' | 'en';
@@ -46,6 +65,33 @@ export interface Identification {
   searchQueries: string[];
   /** 0..1, how sure the model is about name/brand/model. */
   confidence: number;
+  /**
+   * 0 to 4 yes/no questions whose answer moves the price of THIS kind of object (electronics: "Does it power on?",
+   * "Charging cable included?"; a cutlery set: "Complete?"). Empty when nothing of the kind matters.
+   */
+  checks: ConditionCheck[];
+}
+
+export interface ConditionCheck {
+  /** Stable slug, unique within the item, e.g. "powers-on". */
+  id: string;
+  question: { de: string; en: string };
+  /** What the answer "no" means: defective = compare with defective offers; discount = price reduced by discountPct. */
+  ifNo: 'defective' | 'discount';
+  /** Model estimate, 1..90, only for ifNo "discount". */
+  discountPct?: number;
+  /** What the photos show, if they show it (cable lying next to the device). The user's answer wins. */
+  seenInPhotos?: 'yes' | 'no';
+}
+
+export interface Photo {
+  id: string;
+  originalName: string;
+  imageUrl: string;
+  thumbUrl: string;
+  /** Cleaned-up copy for a listing, when one was made. */
+  enhancedUrl?: string;
+  enhancedBy?: 'basic' | 'codex';
 }
 
 export interface Comparable {
@@ -91,6 +137,19 @@ export interface Valuation {
   saleChance: SaleChance;
   /** 0..1 heuristic from supply, price spread and identification confidence. Not based on sold data. */
   saleChanceScore: number;
+  /**
+   * working: prices of comparable working offers. defective: a check with ifNo "defective" is answered "no", so the
+   * prices come from offers marked defective (or, without such offers, from the working price with a flat discount;
+   * then basisEstimated is true).
+   */
+  basis: 'working' | 'defective';
+  basisEstimated?: boolean;
+  /** realisticPriceEur before the discounts in adjustments. Equal to realisticPriceEur when there are none. */
+  basePriceEur: number;
+  /** Discounts applied because of answered checks, in order. */
+  adjustments: { checkId: string; pct: number }[];
+  /** Ids of checks with ifNo "defective" that nobody answered: the price assumes a working item. */
+  untestedCheckIds: string[];
 }
 
 export interface ManualEntry {
@@ -106,16 +165,61 @@ export interface Item {
   createdAt: string;
   updatedAt: string;
   status: ItemStatus;
+  /** Name of the first photo. */
   originalName: string;
+  /** Cover = first photo. Kept next to photos for convenience. */
   imageUrl: string;
   thumbUrl: string;
+  /** All photos of this object, at least one. The model sees all of them in one call. */
+  photos: Photo[];
+  /** Set when automatic grouping failed or was unsure; English, shown as is. */
+  groupingNote?: string;
   identification?: Identification;
-  /** Which provider and model produced the identification. */
-  identifiedBy?: { provider: ProviderId; model?: string };
+  /**
+   * Which provider and model produced the identification. escalatedFrom is set when a first, cheaper model was not
+   * confident enough and the second one was asked (Settings.ai.escalation).
+   */
+  identifiedBy?: {
+    provider: ProviderId;
+    model?: string;
+    escalatedFrom?: { provider: ProviderId; model?: string; confidence: number };
+  };
+  /** The user's answers to identification.checks, by check id. Missing = not answered. */
+  checkAnswers: Record<string, CheckAnswer>;
+  listing?: Listing;
   sources: SourceResult[];
   manual: ManualEntry[];
   valuation?: Valuation;
   error?: { code: string; message: string };
+}
+
+/** Text for the user's own marketplace listing. German, because the marketplaces are. */
+export interface Listing {
+  title: string;
+  description: string;
+  priceEur: number;
+  /** true once the user changed title, description or price by hand. */
+  edited: boolean;
+  generatedBy: { provider: ProviderId; model?: string };
+  createdAt: string;
+}
+
+export interface ProcessBatchRequest {
+  grouping: 'auto' | 'separate' | 'together';
+}
+export interface MergeRequest {
+  ids: string[];
+}
+export interface SplitRequest {
+  photoIds: string[];
+}
+export interface ListingRequest {
+  /** false or omitted: return the stored listing if there is one. true: write a new one. */
+  regenerate?: boolean;
+}
+export interface EnhanceRequest {
+  /** basic: rotate, exposure, mild sharpening, no content change. codex: image model clean-up, only if available. */
+  method: 'basic' | 'codex';
 }
 
 export interface ItemPatch {
@@ -125,6 +229,12 @@ export interface ItemPatch {
   manual?: ManualEntry[];
   /** Mark single comparables as relevant or not, by url. */
   comparableOverrides?: { url: string; relevant: boolean }[];
+  /** Answers to checks, merged into Item.checkAnswers; valuation is recomputed, no new lookup. */
+  checkAnswers?: Record<string, CheckAnswer>;
+  /** Hand edits of the listing (sets Listing.edited). Only when a listing exists. */
+  listing?: Partial<Pick<Listing, 'title' | 'description' | 'priceEur'>>;
+  /** New order of the photos (all ids of the item); the first becomes the cover. */
+  photoOrder?: string[];
 }
 
 export type ItemEvent =
@@ -153,8 +263,17 @@ export interface Settings {
   filterOutliers: boolean;
   outlierMedianFraction: number;
   ai: {
+    /** First model that looks at the photos. */
     identify: ProviderChoice;
-    /** Listing texts (later milestone). */
+    /**
+     * Second opinion: when the first model reports a confidence below belowConfidence (0..1), the photos go to this
+     * model and its answer is used. The confidence is the model's own estimate, so this saves quota but does not catch
+     * every mistake.
+     */
+    escalation: { enabled: boolean; belowConfidence: number; to: ProviderChoice };
+    /** Sorts the photos of a batch into objects (ProcessBatchRequest "auto"). */
+    grouping: ProviderChoice;
+    /** Listing texts. */
     text: ProviderChoice;
     /** Relevance check of comparables; provider "mock" here means "skip the check". */
     relevance: ProviderChoice;
@@ -177,8 +296,10 @@ export const DEFAULT_SETTINGS: Settings = {
   filterOutliers: true,
   outlierMedianFraction: 0.4,
   ai: {
-    identify: { provider: 'claude-cli' },
-    text: { provider: 'claude-cli' },
+    identify: { provider: 'claude-cli', model: 'haiku' },
+    escalation: { enabled: true, belowConfidence: 0.8, to: { provider: 'claude-cli', model: 'sonnet' } },
+    grouping: { provider: 'claude-cli', model: 'sonnet' },
+    text: { provider: 'claude-cli', model: 'sonnet' },
     relevance: { provider: 'claude-cli' },
     ollamaUrl: 'http://localhost:11434',
     openaiBaseUrl: 'https://api.openai.com/v1',
@@ -194,6 +315,8 @@ export interface ProviderInfo {
   /** Installed / reachable / key present. Secrets come from environment variables only, never from the UI. */
   available: boolean;
   supportsVision: boolean;
+  /** Can clean up photos (EnhanceRequest "codex"). */
+  supportsImageEdit?: boolean;
   /** Why it is not available, or which env var is missing. English, shown as is. */
   detail?: string;
   defaultModel?: string;
