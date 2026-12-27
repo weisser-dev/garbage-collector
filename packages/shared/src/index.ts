@@ -19,6 +19,15 @@
  *                                          "grouping", a model sorts the photos into objects, items are merged
  *                                          accordingly (merged-away items are announced as "deleted" events) and queued.
  *                                          If grouping fails the items are queued separately and Item.groupingNote says so.
+ *                                          With findObjects (default true for "auto" and "separate", ignored for
+ *                                          "together"): every item that ends up with exactly ONE photo is first checked
+ *                                          for several separately sellable objects (a shelf of books, a board of cups).
+ *                                          If the photo shows more than one, the item is replaced by one item per object
+ *                                          (see Item.focus); the replaced item is announced as a "deleted" event.
+ *   POST   /api/items/:id/objects          -> Item[]  (same check for one existing single-photo item, on request:
+ *                                          "this photo shows several things". Returns the items that replace it, or
+ *                                          the unchanged item in a list when only one object was found. Synchronous,
+ *                                          may take up to two minutes. 409 for items with several photos.)
  *   POST   /api/items/merge                (body: MergeRequest) -> Item  (first id survives and gets all photos in the
  *                                          given order; the others are deleted; the item is re-queued from the start)
  *   POST   /api/items/:id/split            (body: SplitRequest) -> Item[]  (the named photos move to ONE new item in the
@@ -42,7 +51,10 @@
 export type ProviderId = 'claude-cli' | 'codex-cli' | 'ollama' | 'anthropic-api' | 'openai-compatible' | 'mock';
 export type SourceId = 'kleinanzeigen' | 'ebay' | 'manual';
 export type Verdict = 'red' | 'yellow' | 'green' | 'unknown';
-/** waiting: uploaded with hold, not processed yet. grouping: a model is sorting the photos of the batch into objects. */
+/**
+ * waiting: uploaded with hold, not processed yet. grouping: a model is sorting the photos of the batch into objects,
+ * or looking for several objects in the photo of this item.
+ */
 export type ItemStatus = 'waiting' | 'grouping' | 'queued' | 'identifying' | 'pricing' | 'done' | 'error';
 export type CheckAnswer = 'yes' | 'no' | 'unknown';
 export type Condition = 'new' | 'good' | 'used' | 'defective' | 'unknown';
@@ -92,6 +104,27 @@ export interface Photo {
   /** Cleaned-up copy for a listing, when one was made. */
   enhancedUrl?: string;
   enhancedBy?: 'basic' | 'codex';
+}
+
+/**
+ * Set on an item that is ONE of several objects found in a shared overview photo. Such an item has two photos: first
+ * a cut-out of the object (the cover), then the whole overview photo. The model appraises only this object.
+ */
+export interface ObjectFocus {
+  /** What the finder model called it, German, e.g. "Buch: Ganghofer, Die Martinsklause". Given to the appraiser. */
+  label: string;
+  /** Where it is in the overview photo, one short phrase per language ("4th spine from the left, middle shelf"). */
+  position: { de: string; en: string };
+  /** Region in the overview photo, fractions 0..1 of width and height, before padding. */
+  box?: { x: number; y: number; w: number; h: number };
+  /** Number of pieces when the object is a lot sold together (6 matching cups, 6 volumes). 1 otherwise. */
+  pieces: number;
+  /** File name of the overview photo, to show "from photo ...". */
+  fromPhoto: string;
+  /** Shared by all items that came out of the same overview photo. */
+  groupId: string;
+  /** Number of objects found in that photo (at the time it was split). */
+  ofTotal: number;
 }
 
 export interface Comparable {
@@ -174,6 +207,8 @@ export interface Item {
   photos: Photo[];
   /** Set when automatic grouping failed or was unsure; English, shown as is. */
   groupingNote?: string;
+  /** Present when this item is one of several objects in a shared overview photo. Survives retry. */
+  focus?: ObjectFocus;
   identification?: Identification;
   /**
    * Which provider and model produced the identification. escalatedFrom is set when a first, cheaper model was not
@@ -190,6 +225,10 @@ export interface Item {
   sources: SourceResult[];
   manual: ManualEntry[];
   valuation?: Valuation;
+  /**
+   * code "needs_closeup": the finder saw an object here but could not read or recognise it (dark, blurred, spine not
+   * legible). No price lookup was made; the user should photograph it alone, or delete the item.
+   */
   error?: { code: string; message: string };
 }
 
@@ -206,6 +245,8 @@ export interface Listing {
 
 export interface ProcessBatchRequest {
   grouping: 'auto' | 'separate' | 'together';
+  /** Look for several objects in single photos. Default true; ignored for "together". */
+  findObjects?: boolean;
 }
 export interface MergeRequest {
   ids: string[];
@@ -273,6 +314,10 @@ export interface Settings {
     escalation: { enabled: boolean; belowConfidence: number; to: ProviderChoice };
     /** Sorts the photos of a batch into objects (ProcessBatchRequest "auto"). */
     grouping: ProviderChoice;
+    /** Finds the separate objects in one overview photo. Needs to read small text, so not the cheapest model. */
+    objects: ProviderChoice;
+    /** Upper limit of objects taken from one photo, 2..60. Each object costs one identification and one lookup. */
+    maxObjectsPerPhoto: number;
     /** Listing texts. */
     text: ProviderChoice;
     /** Relevance check of comparables; provider "mock" here means "skip the check". */
@@ -299,6 +344,8 @@ export const DEFAULT_SETTINGS: Settings = {
     identify: { provider: 'claude-cli', model: 'haiku' },
     escalation: { enabled: true, belowConfidence: 0.8, to: { provider: 'claude-cli', model: 'sonnet' } },
     grouping: { provider: 'claude-cli', model: 'sonnet' },
+    objects: { provider: 'claude-cli', model: 'sonnet' },
+    maxObjectsPerPhoto: 30,
     text: { provider: 'claude-cli', model: 'sonnet' },
     relevance: { provider: 'claude-cli' },
     ollamaUrl: 'http://localhost:11434',
