@@ -39,6 +39,9 @@
  *                                          its photos and appends it to Item.salesImages; synchronous, up to five
  *                                          minutes; 409 "image_model_unavailable" when no provider can do it)
  *   DELETE /api/items/:id/sales-image/:imageId  -> Item
+ *   POST   /api/categories/assign          -> { assigned: number }  (gives every identified item without
+ *                                          Identification.categoryId one, with the text model, many items per call;
+ *                                          for items stored by older versions; announces changed items as events)
  *   GET    /api/items?batchId=...          -> Item[]  (newest first; all items when batchId is omitted)
  *   GET    /api/items/:id                  -> Item
  *   PATCH  /api/items/:id                  (body: ItemPatch) -> Item  (valuation is recomputed)
@@ -65,13 +68,47 @@ export type Condition = 'new' | 'good' | 'used' | 'defective' | 'unknown';
 export type SaleChance = 'low' | 'medium' | 'high';
 export type Language = 'de' | 'en';
 
+/**
+ * Fixed categories, so that lists can be filtered and grouped. The model must pick exactly one; "other" only when
+ * nothing fits. Order = display order.
+ */
+export const CATEGORIES = [
+  { id: 'books', de: 'Bücher', en: 'Books' },
+  { id: 'media', de: 'Filme, Musik & Spiele', en: 'Films, music & games' },
+  { id: 'electronics', de: 'Elektronik', en: 'Electronics' },
+  { id: 'photo-optics', de: 'Foto & Optik', en: 'Photo & optics' },
+  { id: 'appliances', de: 'Haushaltsgeräte', en: 'Household appliances' },
+  { id: 'kitchenware', de: 'Küche & Haushalt', en: 'Kitchen & household' },
+  { id: 'porcelain-ceramics', de: 'Porzellan & Keramik', en: 'Porcelain & ceramics' },
+  { id: 'glass-crystal', de: 'Glas & Kristall', en: 'Glass & crystal' },
+  { id: 'cutlery-silver', de: 'Besteck & Silber', en: 'Cutlery & silver' },
+  { id: 'metalware', de: 'Zinn, Messing & Kupfer', en: 'Pewter, brass & copper' },
+  { id: 'clocks-watches', de: 'Uhren', en: 'Clocks & watches' },
+  { id: 'jewelry', de: 'Schmuck', en: 'Jewellery' },
+  { id: 'art-pictures', de: 'Bilder & Kunst', en: 'Pictures & art' },
+  { id: 'decoration', de: 'Dekoration', en: 'Decoration' },
+  { id: 'furniture', de: 'Möbel', en: 'Furniture' },
+  { id: 'lamps', de: 'Lampen', en: 'Lamps' },
+  { id: 'textiles-clothing', de: 'Textilien & Kleidung', en: 'Textiles & clothing' },
+  { id: 'toys', de: 'Spielzeug', en: 'Toys' },
+  { id: 'musical-instruments', de: 'Musikinstrumente', en: 'Musical instruments' },
+  { id: 'tools-garden', de: 'Werkzeug & Garten', en: 'Tools & garden' },
+  { id: 'sports-leisure', de: 'Sport & Freizeit', en: 'Sports & leisure' },
+  { id: 'collectibles', de: 'Sammeln (Münzen, Marken, Karten)', en: 'Collectibles (coins, stamps, cards)' },
+  { id: 'other', de: 'Sonstiges', en: 'Other' },
+] as const;
+export type CategoryId = (typeof CATEGORIES)[number]['id'];
+
 /** What the vision model says about the photo. */
 export interface Identification {
   /** Short name a buyer would search for, in German (the marketplaces are German). */
   name: string;
   brand?: string;
   model?: string;
+  /** Free-text kind of thing, German ("Zinnbecher", "Roman"). For display next to the fixed category. */
   category: string;
+  /** One of CATEGORIES. Always set by this version; missing only in items stored by older versions. */
+  categoryId?: CategoryId;
   condition: Condition;
   /** Visible condition details, one short sentence per language. */
   conditionNotes: { de: string; en: string };
