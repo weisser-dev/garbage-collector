@@ -10,7 +10,7 @@ export interface Config {
   host: string;
   dataDir: string;
   webDir: string;
-  skillDir: string;
+  skillsDir: string;
   /** Parallel provider calls for identification (and, separately, for the pricing step). */
   concurrency: number;
   /** Time limit for one provider call. */
@@ -31,7 +31,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     host: env.HOST || '0.0.0.0',
     dataDir: resolve(env.GC_DATA_DIR || './data'),
     webDir: resolve(env.GC_WEB_DIR || resolve(packageRoot, '../web/dist')),
-    skillDir: resolve(env.GC_SKILL_DIR || resolve(packageRoot, '../../skills/appraise-item')),
+    skillsDir: resolve(env.GC_SKILLS_DIR || resolve(packageRoot, '../../skills')),
     concurrency: positiveInt(env.GC_CONCURRENCY, 2, 16),
     aiTimeoutMs: positiveInt(env.GC_AI_TIMEOUT_MS, 120_000, 900_000),
     version: pkg.version,

@@ -1,5 +1,5 @@
-import { readFile } from 'node:fs/promises';
 import { AppError } from '../errors.js';
+import { anthropicImages } from './http.js';
 import type { JsonRequest, Provider } from './types.js';
 import { cliEnv, findBinary, providerFailure, run, withWorkDir } from './util.js';
 
@@ -36,11 +36,9 @@ export function claudeArgs(req: Pick<JsonRequest, 'system' | 'schema' | 'model'>
   ];
 }
 
-export function claudeInput(prompt: string, imageBase64?: string): string {
+export function claudeInput(prompt: string, images: Buffer[] = []): string {
   const content = [
-    ...(imageBase64
-      ? [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageBase64 } }]
-      : []),
+    ...anthropicImages(images),
     { type: 'text', text: prompt },
   ];
   return `${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`;
@@ -87,12 +85,11 @@ export function claudeCli(env: NodeJS.ProcessEnv): Provider {
         : { available: false, detail: 'The claude CLI is not on the PATH of the server' };
     },
     async runJson(req) {
-      const image = req.imagePath ? (await readFile(req.imagePath)).toString('base64') : undefined;
       return withWorkDir(req.schema, async (cwd) => {
         const out = await run({
           command: 'claude',
           args: claudeArgs(req),
-          input: claudeInput(req.prompt, image),
+          input: claudeInput(req.prompt, req.images),
           cwd,
           env: cliEnv(env),
           timeoutMs: req.timeoutMs,

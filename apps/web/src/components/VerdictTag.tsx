@@ -1,7 +1,7 @@
 import type { Item } from '@gc/shared';
 import { useI18n } from '../i18n';
 import { isBusy, verdictOf } from '../format';
-import { VerdictIcon } from './Icons';
+import { PauseIcon, VerdictIcon } from './Icons';
 
 /** The luggage-tag label: verdict when finished, progress or failure before that. */
 export function VerdictTag({ item }: { item: Item }) {
@@ -11,6 +11,14 @@ export function VerdictTag({ item }: { item: Item }) {
       <span className="tag tag-busy">
         <span className="spinner" aria-hidden="true" />
         {t.status[item.status]}
+      </span>
+    );
+  }
+  if (item.status === 'waiting') {
+    return (
+      <span className="tag tag-unknown">
+        <PauseIcon />
+        {t.status.waiting}
       </span>
     );
   }

@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "description"],
+  "properties": {
+    "title": { "type": "string", "description": "German title, at most 65 characters." },
+    "description": { "type": "string", "description": "German description, plain text, 3 to 8 short lines." }
+  }
+}

@@ -1,4 +1,15 @@
-import type { ApiError, Item, ItemPatch, ProviderInfo, Settings, SourceInfo } from '@gc/shared';
+import type {
+  ApiError,
+  EnhanceRequest,
+  Item,
+  ItemPatch,
+  ListingRequest,
+  MergeRequest,
+  ProviderInfo,
+  Settings,
+  SourceInfo,
+  SplitRequest,
+} from '@gc/shared';
 
 export interface EventStream {
   onopen: ((event: Event) => void) | null;
@@ -54,6 +65,11 @@ export const api = {
   patchItem: (id: string, patch: ItemPatch) => request<Item>(item(id), 'PATCH', patch),
   retryItem: (id: string) => request<Item>(`${item(id)}/retry`, 'POST'),
   deleteItem: (id: string) => request<void>(item(id), 'DELETE'),
+  mergeItems: (body: MergeRequest) => request<Item>('/api/items/merge', 'POST', body),
+  splitItem: (id: string, body: SplitRequest) => request<Item[]>(`${item(id)}/split`, 'POST', body),
+  writeListing: (id: string, body: ListingRequest) => request<Item>(`${item(id)}/listing`, 'POST', body),
+  enhancePhoto: (id: string, photoId: string, body: EnhanceRequest) =>
+    request<Item>(`${item(id)}/photos/${encodeURIComponent(photoId)}/enhance`, 'POST', body),
   settings: () => request<Settings>('/api/settings'),
   saveSettings: (settings: Partial<Settings>) => request<Settings>('/api/settings', 'PUT', settings),
   providers: () => request<ProviderInfo[]>('/api/providers'),

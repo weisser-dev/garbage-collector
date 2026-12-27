@@ -1,11 +1,28 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["name", "brand", "model", "category", "condition", "conditionNotes", "summary", "searchQueries", "confidence"],
+  "required": [
+    "name",
+    "brand",
+    "model",
+    "category",
+    "condition",
+    "conditionNotes",
+    "summary",
+    "searchQueries",
+    "confidence",
+    "checks"
+  ],
   "properties": {
-    "name": { "type": "string", "description": "Short German name a buyer would search for, e.g. \"Bosch PSB 500 RE Schlagbohrmaschine\"." },
+    "name": {
+      "type": "string",
+      "description": "Short German name a buyer would search for, e.g. \"Bosch PSB 500 RE Schlagbohrmaschine\"."
+    },
     "brand": { "type": ["string", "null"], "description": "Brand or maker, only if visible or unmistakable; otherwise null." },
-    "model": { "type": ["string", "null"], "description": "Model or type designation, only if readable or unmistakable; otherwise null." },
+    "model": {
+      "type": ["string", "null"],
+      "description": "Model or type designation, only if readable or unmistakable; otherwise null."
+    },
     "category": { "type": "string", "description": "Short German category, e.g. \"Elektrowerkzeug\"." },
     "condition": { "type": "string", "enum": ["new", "good", "used", "defective", "unknown"] },
     "conditionNotes": {
@@ -31,6 +48,43 @@
       "items": { "type": "string" },
       "description": "1 to 3 German marketplace search queries, most specific first, 2 to 5 words each."
     },
-    "confidence": { "type": "number", "description": "0 to 1: how sure name, brand and model are." }
+    "confidence": { "type": "number", "description": "0 to 1: how sure name, brand and model are." },
+    "checks": {
+      "type": "array",
+      "description": "0 to 4 yes/no questions whose answer clearly changes the price of this kind of object. Empty when there are none.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "question", "ifNo", "discountPct", "seenInPhotos"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Short English slug, e.g. \"powers-on\", \"charging-cable\", \"complete\"."
+          },
+          "question": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["de", "en"],
+            "properties": {
+              "de": { "type": "string", "description": "Short German yes/no question where \"yes\" is the good answer." },
+              "en": { "type": "string", "description": "The same question in English." }
+            }
+          },
+          "ifNo": {
+            "type": "string",
+            "enum": ["defective", "discount"],
+            "description": "defective: a \"no\" means the item is broken. discount: a \"no\" only lowers the price."
+          },
+          "discountPct": {
+            "type": ["integer", "null"],
+            "description": "1 to 90: how much lower the price is when the answer is \"no\". Null for \"defective\"."
+          },
+          "seenInPhotos": {
+            "anyOf": [{"type": "string", "enum": ["yes", "no"]}, {"type": "null"}],
+            "description": "Answer only if a photo actually shows it, otherwise null."
+          }
+        }
+      }
+    }
   }
 }

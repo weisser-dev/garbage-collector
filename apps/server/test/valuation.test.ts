@@ -1,6 +1,6 @@
-import { DEFAULT_SETTINGS } from '@gc/shared';
+import { type ConditionCheck, DEFAULT_SETTINGS } from '@gc/shared';
 import { describe, expect, it } from 'vitest';
-import { evaluate, median, saleChance, verdictFor, type ValuationInput } from '../src/valuation.js';
+import { DEFECTIVE_PRICE_SHARE, evaluate, median, saleChance, verdictFor, type ValuationInput } from '../src/valuation.js';
 import { sourceResult } from './helpers.js';
 
 const run = (input: Partial<ValuationInput>) =>
@@ -80,6 +80,55 @@ describe('evaluate', () => {
       manual: [{ source: 'kleinanzeigen', minPriceEur: 10, maxPriceEur: 90, offerCount: 12 }],
     });
     expect(valuation).toMatchObject({ minPriceEur: 10, maxPriceEur: 90, comparableCount: 3, offerCount: 15 });
+  });
+});
+
+describe('condition checks', () => {
+  const question = { de: '?', en: '?' };
+  const power: ConditionCheck = { id: 'power', question, ifNo: 'defective' };
+  const cable: ConditionCheck = { id: 'cable', question, ifNo: 'discount', discountPct: 10 };
+  const cover: ConditionCheck = { id: 'cover', question, ifNo: 'discount', discountPct: 50 };
+  const sources = [sourceResult([10, 14, 41, 50, 60])];
+  const aiExcluded = { 'https://example.test/10': 'defective', 'https://example.test/14': 'defective' } as const;
+  const value = (extra: Partial<ValuationInput>) => run({ sources, aiExcluded, checks: [power, cable, cover], ...extra }).valuation;
+
+  it('assumes a working item while nobody answered, and says so', () => {
+    expect(value({})).toMatchObject({
+      basis: 'working', realisticPriceEur: 40, basePriceEur: 40, adjustments: [], untestedCheckIds: ['power'], verdict: 'green',
+    });
+    expect(value({ checkAnswers: { power: 'yes' } })).toMatchObject({ realisticPriceEur: 40, untestedCheckIds: [] });
+  });
+
+  it('uses the defective offers when it does not work', () => {
+    const v = value({ checkAnswers: { power: 'no' } });
+    expect(v).toMatchObject({ basis: 'defective', comparableCount: 2, minPriceEur: 10, maxPriceEur: 14, realisticPriceEur: 9, verdict: 'red' });
+    expect(v.basisEstimated).toBeUndefined();
+    expect(value({ checkAnswers: { power: 'no' }, overrides: { 'https://example.test/10': false } }).minPriceEur).toBe(14);
+  });
+
+  it('estimates from the working price without defective offers', () => {
+    const v = value({ aiExcluded: {}, sources: [sourceResult([41, 50, 60])], checkAnswers: { power: 'no' } });
+    expect(v).toMatchObject({ basis: 'defective', basisEstimated: true, minPriceEur: 41, basePriceEur: 40 * DEFECTIVE_PRICE_SHARE });
+  });
+
+  it('applies discounts in order and keeps the base price', () => {
+    const v = value({ checkAnswers: { cable: 'no', cover: 'no' } });
+    expect(v).toMatchObject({
+      basePriceEur: 40, realisticPriceEur: 18, verdict: 'yellow',
+      adjustments: [{ checkId: 'cable', pct: 10 }, { checkId: 'cover', pct: 50 }],
+    });
+    expect(value({ checkAnswers: { power: 'no', cover: 'no' } })).toMatchObject({ basePriceEur: 9, realisticPriceEur: 4.5 });
+  });
+
+  it('prefers the answer of the user over what a photo shows', () => {
+    const checks = [{ ...cover, seenInPhotos: 'no' as const }, { ...power, seenInPhotos: 'yes' as const }];
+    expect(value({ checks })).toMatchObject({ realisticPriceEur: 20, untestedCheckIds: [] });
+    expect(value({ checks, checkAnswers: { cover: 'yes' } }).realisticPriceEur).toBe(40);
+    expect(value({ checks, checkAnswers: { cover: 'unknown', power: 'unknown' } })).toMatchObject({ realisticPriceEur: 40, untestedCheckIds: ['power'] });
+  });
+
+  it('stays unknown without prices', () => {
+    expect(run({ checks: [power], checkAnswers: { power: 'no' } }).valuation).toMatchObject({ verdict: 'unknown', basis: 'defective', realisticPriceEur: 0 });
   });
 });
 

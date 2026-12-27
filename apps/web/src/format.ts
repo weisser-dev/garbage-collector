@@ -26,7 +26,7 @@ export function priceOf(item: Item): number | undefined {
   return item.status === 'done' && v && v.comparableCount > 0 ? v.realisticPriceEur : undefined;
 }
 
-export const isBusy = (item: Item) => item.status === 'queued' || item.status === 'identifying' || item.status === 'pricing';
+export const isBusy = (item: Item) => item.status !== 'done' && item.status !== 'error' && item.status !== 'waiting';
 
 export type SortKey = 'newest' | 'price-desc' | 'price-asc';
 

@@ -45,6 +45,22 @@ export const ExternalIcon = () => (
   </Icon>
 );
 
+export const PauseIcon = () => (
+  <Icon>
+    <path d="M9 6v12M15 6v12" />
+  </Icon>
+);
+export const CheckIcon = () => (
+  <Icon>
+    <path d="M9 11l3 3 8-8M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10" />
+  </Icon>
+);
+export const PencilIcon = () => (
+  <Icon>
+    <path d="M4 20l4-1L19 8l-3-3L5 16zM14 7l3 3" />
+  </Icon>
+);
+
 /** Each verdict has its own shape, so colour is never the only signal. */
 export function VerdictIcon({ verdict }: { verdict: Verdict }) {
   return (

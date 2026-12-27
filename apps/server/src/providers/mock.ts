@@ -1,41 +1,74 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import type { Provider } from './types.js';
+
+const check = (id: string, de: string, en: string, ifNo: 'defective' | 'discount', discountPct: number | null = null) => ({
+  id, question: { de, en }, ifNo, discountPct, seenInPhotos: null as 'yes' | 'no' | null,
+});
 
 const SAMPLES = [
   {
     name: 'Zassenhaus Kaffeemühle', brand: 'Zassenhaus', model: null, category: 'Küche', condition: 'used',
     conditionNotes: { de: 'Leichte Gebrauchsspuren am Holz.', en: 'Light wear on the wood.' },
     summary: { de: 'Handkaffeemühle aus Holz mit Schublade.', en: 'Wooden hand coffee grinder with drawer.' },
-    searchQueries: ['zassenhaus kaffeemühle', 'kaffeemühle holz'], confidence: 0.8,
+    searchQueries: ['zassenhaus kaffeemühle', 'kaffeemühle holz'], confidence: 0.85,
+    checks: [check('grinder-turns', 'Dreht das Mahlwerk?', 'Does the grinder turn?', 'defective')],
   },
   {
-    name: 'Bosch PSB 500 RE Schlagbohrmaschine', brand: 'Bosch', model: 'PSB 500 RE', category: 'Elektrowerkzeug',
-    condition: 'good',
+    name: 'Xbox Wireless Controller', brand: 'Microsoft', model: null, category: 'Konsolen', condition: 'good',
     conditionNotes: { de: 'Sauber, Funktion nicht prüfbar.', en: 'Clean, function cannot be verified.' },
-    summary: { de: 'Kabelgebundene Schlagbohrmaschine.', en: 'Corded impact drill.' },
-    searchQueries: ['bosch psb 500 schlagbohrmaschine', 'bosch schlagbohrmaschine'], confidence: 0.95,
+    summary: { de: 'Kabelloser Controller mit Batteriefach.', en: 'Wireless controller with battery compartment.' },
+    searchQueries: ['xbox wireless controller', 'xbox controller'], confidence: 0.95,
+    checks: [
+      check('powers-on', 'Geht er an?', 'Does it power on?', 'defective'),
+      { ...check('battery-cover', 'Batteriedeckel vorhanden?', 'Battery cover included?', 'discount', 20), seenInPhotos: 'yes' as const },
+    ],
   },
   {
-    name: 'Alte Milchkanne aus Aluminium', brand: null, model: null, category: 'Landwirtschaft', condition: 'used',
-    conditionNotes: { de: 'Dellen und Patina.', en: 'Dents and patina.' },
-    summary: { de: 'Milchkanne mit Deckel und Henkel.', en: 'Milk churn with lid and handle.' },
-    searchQueries: ['milchkanne aluminium alt', 'milchkanne deko'], confidence: 0.6,
+    name: 'Besteck-Service versilbert', brand: null, model: null, category: 'Haushalt', condition: 'used',
+    conditionNotes: { de: 'Leicht angelaufen.', en: 'Slightly tarnished.' },
+    summary: { de: 'Besteck für mehrere Personen.', en: 'Cutlery for several people.' },
+    searchQueries: ['besteck versilbert', 'besteck set'], confidence: 0.8,
+    checks: [check('complete', 'Ist das Besteck vollständig?', 'Is the set complete?', 'discount', 40)],
   },
 ];
 
-/** Deterministic fake for tests and demos: the same photo always gives the same sample. */
+/**
+ * Deterministic fake for tests and demos. It does not look at the photos:
+ *  - identify: a sample chosen by the first photo; the model name "mock-small" reports a confidence of 0.5, so
+ *    escalation can be tried
+ *  - grouping: photos 1+2 are one object, 3 is one, 4+5, 6, ...
+ *  - listing: a text built from the facts
+ */
 export function mock(): Provider {
   return {
     id: 'mock',
     supportsVision: true,
     async availability() {
-      return { available: true, detail: 'Demo data; it does not look at the photo' };
+      return { available: true, detail: 'Demo data; it does not look at the photos' };
     },
     async runJson(req) {
-      if (req.task === 'relevance') return { results: [] };
-      const bytes = req.imagePath ? await readFile(req.imagePath) : Buffer.alloc(0);
-      return SAMPLES[createHash('sha256').update(bytes).digest()[0]! % SAMPLES.length];
+      switch (req.task) {
+        case 'relevance':
+          return { results: [] };
+        case 'grouping': {
+          const count = req.images?.length ?? 0;
+          const groups = [];
+          for (let n = 1; n <= count; n += 3) {
+            groups.push({ photos: n + 1 <= count ? [n, n + 1] : [n], certain: true });
+            if (n + 2 <= count) groups.push({ photos: [n + 2], certain: true });
+          }
+          return { groups };
+        }
+        case 'listing': {
+          const facts = JSON.parse(req.prompt) as { name: string; summary: string; conditionNotes: string };
+          return { title: facts.name, description: `Verkaufe ${facts.name}.\n${facts.summary}\n${facts.conditionNotes}` };
+        }
+        case 'identify': {
+          const hash = createHash('sha256').update(req.images?.[0] ?? '').digest();
+          const sample = SAMPLES[hash[0]! % SAMPLES.length]!;
+          return req.model === 'mock-small' ? { ...sample, confidence: 0.5 } : sample;
+        }
+      }
     },
   };
 }

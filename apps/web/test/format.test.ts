@@ -26,15 +26,15 @@ describe('verdicts', () => {
 
   it('counts per verdict and sums only green prices', () => {
     const { counts, greenSum } = summarize(items);
-    expect(counts).toEqual({ green: 1, yellow: 1, red: 1, unknown: 5 });
-    expect(greenSum).toBe(65);
+    expect(counts).toEqual({ green: 2, yellow: 2, red: 2, unknown: 7 });
+    expect(greenSum).toBe(112);
   });
 
   it('filters and sorts, items without price last', () => {
-    expect(selectItems(items, 'red', undefined, 'newest').map((i) => i.id)).toEqual(['red']);
-    expect(selectItems(items, 'all', 20, 'price-asc').map((i) => i.id)).toEqual(['yellow', 'green']);
-    expect(selectItems(items, 'all', undefined, 'price-desc').slice(0, 3).map((i) => i.id)).toEqual(['green', 'yellow', 'red']);
-    expect(selectItems(items, 'all', undefined, 'newest')[0]!.id).toBe('queued');
+    expect(selectItems(items, 'red', undefined, 'newest').map((i) => i.id)).toEqual(['controller', 'red']);
+    expect(selectItems(items, 'all', 20, 'price-asc').map((i) => i.id)).toEqual(['yellow', 'cutlery', 'ipod', 'green']);
+    expect(selectItems(items, 'all', undefined, 'price-desc').slice(0, 3).map((i) => i.id)).toEqual(['green', 'ipod', 'cutlery']);
+    expect(selectItems(items, 'all', undefined, 'newest')[0]!.id).toBe('waiting');
   });
 });
 

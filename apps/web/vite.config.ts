@@ -2,7 +2,8 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
-const server = 'http://localhost:8787';
+// Keep the Host header: the server refuses writes whose Origin names another host.
+const server = { target: 'http://localhost:8787', changeOrigin: false };
 
 export default defineConfig({
   plugins: [

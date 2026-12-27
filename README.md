@@ -7,15 +7,35 @@ It is a self-hosted web app (installable PWA, German and English) for one househ
 
 ## What it does
 
-- **Batch capture.** Take photos on the phone or upload a batch. Photos taken offline are sent when the connection is back.
-- **Identification.** A vision model names the object, brand and model, judges the visible condition and writes search queries.
-  The prompt is a plain skill file, [`skills/appraise-item/SKILL.md`](skills/appraise-item/SKILL.md).
+- **Batch capture.** Take photos on the phone or upload a batch of thirty. Photos taken offline are sent when the connection is back.
+- **Several photos per object.** A cutlery set needs an overview, the hallmark and a detail. The app can sort a batch
+  into objects on its own, or you tell it that every photo is its own thing, or that all of them show one thing.
+  Sorting is done by a model and is sometimes wrong: you can merge items and split photos off with one tap.
+- **Identification.** A vision model sees all photos of an object in one call, names the object, brand and model, judges
+  the visible condition and writes search queries. A fast model can go first, with a second opinion from a stronger one
+  when the first is less than, say, 80 % sure. That certainty is the model's own estimate: it saves quota, it does not
+  catch every mistake.
+- **Quick checks.** Where it moves the price, the app asks two or three yes/no questions that fit the object: does it
+  power on, is the charging cable there, is the set complete. "No" on function compares with defective offers; a
+  missing cable takes off a percentage. Unanswered, the price assumes a working item and says so.
 - **Prices.** Current offers from Kleinanzeigen (crawled, see below) and eBay (official Browse API), plus numbers you type in yourself.
   A second model pass sorts out accessories, defective items, wanted ads and different models.
 - **Verdict.** You set a threshold (default 20 EUR, shipping on top). The realistic price is the cheapest comparable
   offer minus 1 EUR, so yours is the cheapest. Below the threshold by more than 20 %: red. Within 20 %: yellow. Above: green.
   You also get the highest price, the number of offers and a rough sale chance.
+- **Create listing.** One button writes a German title and description from what is established: function is called
+  "untested" unless you said it works. Edit, copy, download the photos, open the marketplace. You post it yourself;
+  nothing is posted automatically.
+- **Photo clean-up.** "Basic" fixes rotation, light and sharpness. With the Codex CLI there is also a generative
+  clean-up with a plain background; it redraws the picture and can smooth away small scratches, so compare it with the
+  original before you use it. The original is never changed.
 - **Export.** CSV of the whole batch for the estate paperwork.
+
+The prompts are plain skill files in [`skills/`](skills): `appraise-item`, `group-photos`, `write-listing`.
+
+Known limits: the price for a defective item without defective offers to compare with is a flat 30 % of the working
+price, an assumption, not data. The relevance check does not separate new from used offers. In batches of more than 20
+photos, pictures of one object that are far apart in upload order can stay separate.
 
 The sale chance is a heuristic from supply, price spread and identification confidence. It is not based on sold
 items; neither marketplace makes those available to an app like this.
@@ -37,7 +57,8 @@ The CLI providers are meant for your own use with your own login. Do not put an 
 subscription in front of other people. The CLIs are started without tools, without your user configuration and in an
 empty directory; the photo is treated as data.
 
-Tested end to end: `claude-cli` and `codex-cli`. The API and Ollama providers are covered by unit tests only so far.
+Tested end to end: `claude-cli` for everything, `codex-cli` for identification and photo clean-up. The API and Ollama
+providers are covered by unit tests only so far.
 
 ## Price sources and their limits
 
@@ -92,13 +113,13 @@ npm run typecheck
 - `packages/shared`: types and the HTTP contract shared by both sides
 - `apps/server`: Fastify, SQLite, job queue, provider and price source adapters, valuation
 - `apps/web`: React PWA; `VITE_MOCK=1 npm run dev -w @gc/web` runs it with sample data and no server
-- `skills/appraise-item`: the identification prompt and its JSON schema
+- `skills/`: the prompts for identification, photo sorting and listing texts, each with its JSON schema
 
 ## Roadmap
 
-- Listing kit: title, description and cleaned-up photos for your own listing
 - More languages
-- Several photos per item
+- eBay verified against the live API
+- A built and tested Docker image
 
 ## License
 

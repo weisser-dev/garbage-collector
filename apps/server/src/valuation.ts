@@ -1,4 +1,6 @@
-import type { Comparable, ManualEntry, SaleChance, Settings, SourceResult, Valuation, Verdict } from '@gc/shared';
+import type {
+  CheckAnswer, Comparable, ConditionCheck, ManualEntry, SaleChance, Settings, SourceResult, Valuation, Verdict,
+} from '@gc/shared';
 import type { ExcludedReason } from './db.js';
 
 export interface ValuationInput {
@@ -10,6 +12,9 @@ export interface ValuationInput {
   overrides: Record<string, boolean>;
   /** Identification.confidence; 0.5 is assumed when unknown. */
   confidence?: number;
+  checks?: ConditionCheck[];
+  /** The user's answers, by check id. */
+  checkAnswers?: Record<string, CheckAnswer>;
   settings: Pick<
     Settings,
     | 'thresholdEur'
@@ -21,6 +26,12 @@ export interface ValuationInput {
     | 'outlierMedianFraction'
   >;
 }
+
+/**
+ * Price of a broken item as a share of the working price, used only when no defective offers were found. Listings for
+ * parts or repair usually ask for roughly 20 to 40 % of the working price; this is an assumption, not measured data.
+ */
+export const DEFECTIVE_PRICE_SHARE = 0.3;
 
 const cents = (n: number) => Math.round(n * 100) / 100;
 const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
@@ -65,6 +76,22 @@ export function saleChance(input: {
   return { saleChance: score >= 0.65 ? 'high' : score >= 0.4 ? 'medium' : 'low', saleChanceScore: score };
 }
 
+/** The user's answer counts first (also "unknown"), then what a photo shows. */
+export function effectiveAnswer(check: ConditionCheck, answers: Record<string, CheckAnswer>): 'yes' | 'no' | undefined {
+  const answer = answers[check.id] ?? check.seenInPhotos;
+  return answer === 'unknown' ? undefined : answer;
+}
+
+/** Offers that the relevance check marked as defective, unless the user excluded them. */
+function defectivePrices(input: ValuationInput): number[] {
+  const prices = input.sources
+    .flatMap((s) => s.comparables)
+    .filter((c) => input.aiExcluded[c.url] === 'defective' && input.overrides[c.url] !== false)
+    .map((c) => c.priceEur);
+  const limit = input.settings.filterOutliers ? input.settings.outlierMedianFraction * median(prices) : 0;
+  return prices.filter((p) => p >= limit);
+}
+
 function mark(c: Comparable, excludedReason?: ExcludedReason): Comparable {
   const { excludedReason: _old, ...rest } = c;
   return excludedReason ? { ...rest, relevant: false, excludedReason } : { ...rest, relevant: true };
@@ -76,6 +103,12 @@ function mark(c: Comparable, excludedReason?: ExcludedReason): Comparable {
  *
  * Manual entries contribute their minimum and maximum as prices and are never treated as outliers.
  * For a marketplace with a manual entry, the entered offer count replaces the one from the search.
+ *
+ * Condition checks: if one with ifNo "defective" is answered "no", the offers marked as defective are the price base
+ * (min, max and median then describe them; manual prices are taken as prices of working items and do not count).
+ * Without such offers the base is DEFECTIVE_PRICE_SHARE of the working price, and min, max and median stay those of
+ * working offers. `relevant` always refers to a working item. Then each "discount" check answered "no" lowers the
+ * price by its percentage, one after the other. The verdict uses the final price.
  */
 export function evaluate(input: ValuationInput): { sources: SourceResult[]; valuation: Valuation } {
   const { settings, overrides } = input;
@@ -115,7 +148,19 @@ export function evaluate(input: ValuationInput): { sources: SourceResult[]; valu
     settings.thresholdEur + (settings.shippingPaidBy === 'seller' ? settings.shippingEur : 0),
   );
 
-  const prices = relevantPrices();
+  const checks = input.checks ?? [];
+  const answers = input.checkAnswers ?? {};
+  const isDefective = checks.some((c) => c.ifNo === 'defective' && effectiveAnswer(c, answers) === 'no');
+  const untestedCheckIds = checks
+    .filter((c) => c.ifNo === 'defective' && effectiveAnswer(c, answers) === undefined)
+    .map((c) => c.id);
+  const adjustments = checks
+    .filter((c) => c.ifNo === 'discount' && c.discountPct && effectiveAnswer(c, answers) === 'no')
+    .map((c) => ({ checkId: c.id, pct: c.discountPct! }));
+
+  const forParts = isDefective ? defectivePrices(input) : [];
+  const basisEstimated = isDefective && forParts.length === 0;
+  const prices = forParts.length > 0 ? forParts : relevantPrices();
   if (prices.length === 0) {
     return {
       sources,
@@ -130,13 +175,19 @@ export function evaluate(input: ValuationInput): { sources: SourceResult[]; valu
         verdict: 'unknown',
         saleChance: 'low',
         saleChanceScore: 0,
+        basis: isDefective ? 'defective' : 'working',
+        basePriceEur: 0,
+        adjustments: [],
+        untestedCheckIds,
       },
     };
   }
 
   const minPriceEur = cents(Math.min(...prices));
   const medianPriceEur = cents(median(prices));
-  const realisticPriceEur = Math.max(1, cents(minPriceEur - settings.undercutEur));
+  const undercut = Math.max(1, minPriceEur - settings.undercutEur);
+  const basePriceEur = Math.max(1, cents(basisEstimated ? undercut * DEFECTIVE_PRICE_SHARE : undercut));
+  const realisticPriceEur = Math.max(1, cents(adjustments.reduce((p, a) => p * (1 - a.pct / 100), basePriceEur)));
   return {
     sources,
     valuation: {
@@ -151,10 +202,17 @@ export function evaluate(input: ValuationInput): { sources: SourceResult[]; valu
       ...saleChance({
         offerCount,
         comparableCount: prices.length,
-        realistic: realisticPriceEur,
+        // A discount for a missing part is no bargain, so the advantage is measured before it. An estimated
+        // price for a broken item has no median to compare with.
+        realistic: basisEstimated ? medianPriceEur : basePriceEur,
         medianPrice: medianPriceEur,
         confidence: input.confidence ?? 0.5,
       }),
+      basis: isDefective ? 'defective' : 'working',
+      ...(basisEstimated && { basisEstimated }),
+      basePriceEur,
+      adjustments,
+      untestedCheckIds,
     },
   };
 }

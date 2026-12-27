@@ -2,10 +2,16 @@ import { useEffect, useState, type FormEvent } from 'react';
 import type { Condition, Identification, Item, ManualEntry, SourceResult } from '@gc/shared';
 import { api, HttpError, isUnreachable } from '../api';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPercent, formatPrice, isBusy, priceOf } from '../format';
+import { formatNumber, formatPercent, formatPrice, isBusy, priceOf, verdictOf } from '../format';
+import { decidedBy, explainValuation } from '../explain';
 import { itemName } from '../components/ItemCard';
 import { VerdictTag } from '../components/VerdictTag';
-import { BackIcon, ExternalIcon } from '../components/Icons';
+import { BackIcon, ExternalIcon, PencilIcon } from '../components/Icons';
+import { Gallery } from '../components/Gallery';
+import { QuickCheck } from '../components/QuickCheck';
+import { ListingBlock } from '../components/Listing';
+import type { Run } from '../components/run';
+import type { UploadQueue } from '../queue/queue';
 import { Loading, Notice, Unreachable } from '../components/Notice';
 import type { ItemsState } from '../items/useItems';
 
@@ -13,8 +19,6 @@ const brandNames = { kleinanzeigen: 'Kleinanzeigen', ebay: 'eBay' };
 const manualSources = ['kleinanzeigen', 'ebay'] as const;
 /** Listing links come from third-party pages: only ever follow web addresses. */
 const safeUrl = (url: string | undefined) => (url && /^https?:\/\//i.test(url) ? url : undefined);
-
-type Run = (action: () => Promise<Item | void>) => Promise<boolean>;
 
 function Comparables({ itemId, source, run, busy }: { itemId: string; source: SourceResult; run: Run; busy: boolean }) {
   const { t, locale } = useI18n();
@@ -191,7 +195,7 @@ function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) 
   );
 }
 
-export function Detail({ id, state }: { id: string; state: ItemsState }) {
+export function Detail({ id, state, queue }: { id: string; state: ItemsState; queue: UploadQueue }) {
   const { t, locale, language } = useI18n();
   const item = state.items.find((i) => i.id === id);
   const [missing, setMissing] = useState<'no' | 'gone' | 'unreachable'>('no');
@@ -199,6 +203,10 @@ export function Detail({ id, state }: { id: string; state: ItemsState }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const [confirming, setConfirming] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [writing, setWriting] = useState(false);
+  const [listingProblem, setListingProblem] = useState('');
+  const [splitId, setSplitId] = useState('');
   const { apply, phase } = state;
   const known = item !== undefined;
 
@@ -257,23 +265,101 @@ export function Detail({ id, state }: { id: string; state: ItemsState }) {
     }
   };
 
+  const write = async (regenerate: boolean) => {
+    setWriting(true);
+    setListingProblem('');
+    try {
+      apply([await api.writeListing(item.id, { regenerate })]);
+      setOpen(true);
+    } catch (error) {
+      setListingProblem(error instanceof HttpError && !isUnreachable(error) ? t.common.requestFailed(error.message) : t.common.unreachable);
+    } finally {
+      setWriting(false);
+    }
+  };
+
+  const onListingButton = () => {
+    if (item.listing) setOpen(!open);
+    else void write(false);
+  };
+
   const ident = item.identification;
   const name = itemName(item, t.item.unnamed);
   const valuation = item.status === 'done' ? item.valuation : undefined;
   const price = priceOf(item);
+  const ready = item.status === 'done' && ident !== undefined;
+  const verdict = verdictOf(item);
+  const locked = busy || isBusy(item) || item.status === 'waiting';
+  const who = decidedBy(item, t, locale);
 
   return (
     <>
       {back}
-      {problem && <Notice tone="error">{problem}</Notice>}
+      {problem && (
+        <div className="sticky-problem">
+          <Notice tone="error">{problem}</Notice>
+        </div>
+      )}
+      <div className="listing-top">
+        <button
+          type="button"
+          className={`button button-big${verdict === 'green' || verdict === 'yellow' ? ' button-primary' : ''}`}
+          disabled={writing || (!item.listing && !ready)}
+          aria-expanded={item.listing ? open : undefined}
+          onClick={onListingButton}
+        >
+          {writing ? <span className="spinner" aria-hidden="true" /> : <PencilIcon />}
+          {!item.listing ? t.listing.create : open ? t.listing.hide : t.listing.show}
+        </button>
+        <div aria-live="polite">
+          {writing && <p className="muted">{t.listing.writing}</p>}
+          {!item.listing && !ready && <p className="muted">{t.listing.notReady}</p>}
+        </div>
+        {listingProblem && (
+          <Notice tone="error">
+            {listingProblem} {t.listing.failedHint} <a href="#/settings">{t.nav.settings}</a>
+          </Notice>
+        )}
+      </div>
+      {item.listing && open && <ListingBlock key={item.id} item={item} run={run} writing={writing} onRewrite={() => void write(true)} />}
+
+      <header className="detail-head">
+        <h1>{name}</h1>
+        {ident && (ident.brand || ident.model) && <p className="muted">{[ident.brand, ident.model].filter(Boolean).join(' · ')}</p>}
+        <div aria-live="polite" className="detail-state">
+          <VerdictTag item={item} />
+          {price !== undefined && <strong className="head-price">{formatPrice(price, locale)}</strong>}
+        </div>
+      </header>
+      {item.groupingNote && <Notice>{item.groupingNote}</Notice>}
+      {splitId && (
+        <Notice>
+          {t.photos.splitDone} <a href={`#/results/${encodeURIComponent(splitId)}`}>{t.photos.splitOpen}</a>
+        </Notice>
+      )}
+      {item.status === 'waiting' && (
+        <div className="notice notice-info">
+          <button type="button" className="button button-primary" disabled={busy} onClick={() => void run(() => queue.startBatch(item.batchId, state.items.filter((i) => i.batchId === item.batchId && i.status === 'waiting').length > 1 ? 'auto' : 'separate'))}>
+            {t.results.start}
+          </button>
+        </div>
+      )}
+
       <div className="detail">
+        <div className="detail-check">
+          <QuickCheck item={item} run={run} disabled={isBusy(item) || item.status === 'waiting'} />
+        </div>
         <div className="detail-about">
-          <img className="photo" src={item.imageUrl} alt={t.detail.photo(name)} />
-          <h1>{name}</h1>
-          {ident && (ident.brand || ident.model) && <p className="muted">{[ident.brand, ident.model].filter(Boolean).join(' · ')}</p>}
-          <div aria-live="polite">
-            <VerdictTag item={item} />
-          </div>
+          <Gallery
+            item={item}
+            name={name}
+            run={run}
+            busy={locked}
+            onSplit={(items) => {
+              apply(items);
+              setSplitId(items.find((i) => i.id !== item.id)?.id ?? '');
+            }}
+          />
           {item.error && <Notice tone="error">{item.error.message}</Notice>}
           {ident && (
             <>
@@ -286,7 +372,7 @@ export function Detail({ id, state }: { id: string; state: ItemsState }) {
               </p>
               <p className="muted">
                 {t.item.sureness(formatPercent(ident.confidence, locale))}
-                {item.identifiedBy && ` · ${t.detail.identifiedBy([item.identifiedBy.provider, item.identifiedBy.model].filter(Boolean).join(' / '))}`}
+                {who && ` · ${who}`}
               </p>
             </>
           )}
@@ -325,6 +411,9 @@ export function Detail({ id, state }: { id: string; state: ItemsState }) {
                   <dd>{formatNumber(valuation.offerCount, locale)}</dd>
                 </div>
               </dl>
+              {ident?.checks.length
+                ? null
+                : explainValuation(item, t, locale, language).map((line) => <p key={line}>{line}</p>)}
               <p className="muted">
                 {t.item.threshold(formatPrice(valuation.effectiveThresholdEur, locale))}. {t.item.chanceHint}
               </p>
@@ -357,16 +446,16 @@ export function Detail({ id, state }: { id: string; state: ItemsState }) {
                     <span className="visually-hidden"> ({t.detail.newTab})</span>
                   </a>
                 )}
-                <Comparables itemId={item.id} source={source} run={run} busy={busy || isBusy(item)} />
+                <Comparables itemId={item.id} source={source} run={run} busy={locked} />
               </section>
             ))}
           </section>
 
-          <ManualForm key={`manual-${item.id}`} item={item} run={run} busy={busy || isBusy(item)} />
-          <EditForm key={`edit-${item.id}`} item={item} run={run} busy={busy || isBusy(item)} />
+          <ManualForm key={`manual-${item.id}`} item={item} run={run} busy={locked} />
+          <EditForm key={`edit-${item.id}`} item={item} run={run} busy={locked} />
 
           <div className="detail-actions">
-            <button type="button" className="button" disabled={busy || isBusy(item)} onClick={() => void run(() => api.retryItem(item.id))}>
+            <button type="button" className="button" disabled={locked} onClick={() => void run(() => api.retryItem(item.id))}>
               {t.detail.rerun}
             </button>
             <button type="button" className="button button-danger" disabled={busy} onClick={() => void remove()}>

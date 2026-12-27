@@ -18,6 +18,21 @@ interface Row {
   record: string;
 }
 
+/** Fills in what version 0 did not know. The photo takes the id of its item, because the files are named after it. */
+export function upgradeRecord(record: ItemRecord): ItemRecord {
+  const { item } = record;
+  item.photos ??= [{ id: item.id, originalName: item.originalName, imageUrl: item.imageUrl, thumbUrl: item.thumbUrl }];
+  item.checkAnswers ??= {};
+  if (item.identification) item.identification.checks ??= [];
+  if (item.valuation) {
+    item.valuation.basis ??= 'working';
+    item.valuation.basePriceEur ??= item.valuation.realisticPriceEur;
+    item.valuation.adjustments ??= [];
+    item.valuation.untestedCheckIds ??= [];
+  }
+  return record;
+}
+
 export class Store {
   readonly db: Database.Database;
 
@@ -44,6 +59,23 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    this.migrate();
+  }
+
+  /** user_version 0 -> 1: items with one image become items with a list of photos. Files keep their names. */
+  private migrate(): void {
+    if ((this.db.pragma('user_version', { simple: true }) as number) >= 1) return;
+    this.db.transaction(() => {
+      for (const { record } of this.db.prepare('SELECT record FROM items').all() as Row[]) {
+        this.save(upgradeRecord(JSON.parse(record) as ItemRecord));
+      }
+      this.db.pragma('user_version = 1');
+    })();
+  }
+
+  /** All or nothing for changes that touch several items. */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
   }
 
   insert(records: ItemRecord[]): void {
@@ -75,6 +107,12 @@ export class Store {
       .prepare(`SELECT record FROM items WHERE status IN (${marks}) ORDER BY created_at, rowid`)
       .all(...statuses) as Row[];
     return rows.map((r) => JSON.parse(r.record) as ItemRecord);
+  }
+
+  /** The item that owns a photo. */
+  findByPhoto(photoId: string): Item | undefined {
+    const rows = this.db.prepare('SELECT record FROM items WHERE instr(record, ?) > 0').all(photoId) as Row[];
+    return rows.map((r) => (JSON.parse(r.record) as ItemRecord).item).find((i) => i.photos.some((p) => p.id === photoId));
   }
 
   save(record: ItemRecord): void {

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import fastifyMultipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
-import type { ApiError, Item, ItemEvent } from '@gc/shared';
+import type { ApiError, Item, ItemEvent, Photo } from '@gc/shared';
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { Config } from './config.js';
@@ -11,10 +11,12 @@ import { toCsv } from './csv.js';
 import { Store } from './db.js';
 import { AppError } from './errors.js';
 import { ImageStore, MEDIA_NAME } from './images.js';
+import { MAX_DESCRIPTION, MAX_TITLE } from './listing.js';
 import { Pipeline } from './pipeline.js';
 import { Providers } from './providers/index.js';
+import type { Provider } from './providers/types.js';
 import { SettingsStore } from './settings.js';
-import { loadSkill } from './skill.js';
+import { loadSkills, MAX_CHECKS } from './skill.js';
 import { EbaySource } from './sources/ebay.js';
 import { KleinanzeigenSource } from './sources/kleinanzeigen.js';
 import type { PriceSource } from './sources/types.js';
@@ -25,6 +27,8 @@ const PING_MS = 25_000;
 
 const text = (max: number) => z.string().trim().max(max);
 const bilingual = z.object({ de: text(1000), en: text(1000) });
+const id = z.string().min(1).max(64);
+const checkId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 const price = z.number().positive().max(10_000_000);
 
 const patchSchema = z.object({
@@ -39,6 +43,18 @@ const patchSchema = z.object({
       summary: bilingual,
       searchQueries: z.array(text(100).min(1)).min(1).max(3),
       confidence: z.number().min(0).max(1),
+      checks: z
+        .array(
+          z.object({
+            id: checkId,
+            question: bilingual,
+            ifNo: z.enum(['defective', 'discount']),
+            discountPct: z.number().min(1).max(90).optional(),
+            seenInPhotos: z.enum(['yes', 'no']).optional(),
+          }),
+        )
+        .max(MAX_CHECKS)
+        .refine((c) => new Set(c.map((x) => x.id)).size === c.length, 'check ids must be unique'),
     })
     .partial()
     .optional(),
@@ -54,7 +70,36 @@ const patchSchema = z.object({
     .max(10)
     .optional(),
   comparableOverrides: z.array(z.object({ url: z.string().max(2000), relevant: z.boolean() })).max(500).optional(),
+  checkAnswers: z.record(checkId, z.enum(['yes', 'no', 'unknown'])).optional(),
+  listing: z
+    .object({ title: text(MAX_TITLE).min(1), description: text(MAX_DESCRIPTION).min(1), priceEur: z.number().min(0).max(10_000_000) })
+    .partial()
+    .optional(),
+  photoOrder: z.array(id).min(1).max(1000).optional(),
 });
+
+const processSchema = z.object({ grouping: z.enum(['auto', 'separate', 'together']) });
+const mergeSchema = z.object({ ids: z.array(id).min(2).max(200) });
+const splitSchema = z.object({ photoIds: z.array(id).min(1).max(1000) });
+const listingSchema = z.object({ regenerate: z.boolean().optional() });
+const enhanceSchema = z.object({ method: z.enum(['basic', 'codex']) });
+
+function parseBody<T>(schema: z.ZodType<T>, body: unknown, code: string): T {
+  const parsed = schema.safeParse(body);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  throw new AppError(code, `${issue?.path.join('.') || 'body'}: ${issue?.message ?? 'invalid'}`);
+}
+
+/** Readable name for a downloaded photo: "Bosch PSB 550 RE 2.jpg". */
+function downloadName(item: Item | undefined, photoId: string): string {
+  const name = (item?.identification?.name ?? item?.originalName.replace(/\.\w+$/, '') ?? '')
+    .replace(/[^\p{L}\p{N} ._-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const index = (item?.photos.findIndex((p) => p.id === photoId) ?? 0) + 1;
+  return `${name || 'photo'}${(item?.photos.length ?? 1) > 1 ? ` ${index}` : ''}.jpg`;
+}
 
 const batchIdSchema = z.string().regex(/^[\w-]{1,64}$/);
 
@@ -62,6 +107,8 @@ export interface AppDeps {
   /** Replaces the network for providers and sources in tests. */
   fetch?: typeof fetch;
   sources?: PriceSource[];
+  /** Replaces built-in AI providers with the same id. */
+  providers?: Provider[];
   logger?: boolean;
 }
 
@@ -74,9 +121,11 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   const images = new ImageStore(config.dataDir);
   const providers = new Providers({
     env: config.env,
-    skill: loadSkill(config.skillDir),
+    skills: loadSkills(config.skillsDir),
     timeoutMs: config.aiTimeoutMs,
     fetch: fetchImpl,
+    log: (message) => app.log.warn(message),
+    ...(deps.providers && { override: deps.providers }),
   });
   const sources = deps.sources ?? [
     new KleinanzeigenSource({ store, fetch: fetchImpl }),
@@ -161,7 +210,8 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   app.post('/api/items', async (req, reply) => {
     if (!req.isMultipart()) throw new AppError('invalid_upload', 'Expected multipart/form-data', 415);
     let batchId: string = randomUUID();
-    const saved: { id: string; originalName: string }[] = [];
+    let hold = false;
+    const photos: Photo[] = [];
     try {
       // One file in memory at a time; nothing is queued until the whole request was read without an error.
       for await (const part of req.parts()) {
@@ -171,36 +221,19 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
             if (!parsed.success) throw new AppError('invalid_batch_id', 'batchId may contain letters, digits, _ and - only');
             batchId = parsed.data;
           }
+          if (part.fieldname === 'hold') hold = part.value === '1' || part.value === 'true';
           continue;
         }
         if (part.fieldname !== 'images') throw new AppError('invalid_upload', 'Files must be sent in the field "images"');
-        const id = randomUUID();
         const originalName = (part.filename || 'photo').replace(/[\u0000-\u001f\u007f]/g, '').slice(-200) || 'photo';
-        const bytes = await part.toBuffer();
-        saved.push({ id, originalName });
-        await images.save(id, bytes, originalName);
+        photos.push(await images.save(randomUUID(), await part.toBuffer(), originalName));
       }
-      if (saved.length === 0) throw new AppError('invalid_upload', 'No images in the field "images"');
+      if (photos.length === 0) throw new AppError('invalid_upload', 'No images in the field "images"');
     } catch (err) {
-      await Promise.all(saved.map((s) => images.remove(s.id)));
+      await images.remove(photos);
       throw err;
     }
-    const now = new Date().toISOString();
-    const items = saved.map(
-      ({ id, originalName }): Item => ({
-        id,
-        batchId,
-        createdAt: now,
-        updatedAt: now,
-        status: 'queued',
-        originalName,
-        imageUrl: `/media/${id}.jpg`,
-        thumbUrl: `/media/${id}_thumb.jpg`,
-        sources: [],
-        manual: [],
-      }),
-    );
-    pipeline.add(items);
+    const items = pipeline.add(photos, batchId, hold);
     return reply.status(201).send(items);
   });
 
@@ -213,13 +246,21 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
     return record.item;
   });
   app.patch<{ Params: { id: string } }>('/api/items/:id', async (req) => {
-    const parsed = patchSchema.safeParse(req.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new AppError('invalid_patch', `${issue?.path.join('.') || 'body'}: ${issue?.message ?? 'invalid'}`);
-    }
-    return pipeline.patch(req.params.id, parsed.data);
+    return pipeline.patch(req.params.id, parseBody(patchSchema, req.body, 'invalid_patch'));
   });
+  app.post<{ Params: { batchId: string } }>('/api/batches/:batchId/process', async (req) =>
+    pipeline.processBatch(req.params.batchId, parseBody(processSchema, req.body, 'invalid_request').grouping),
+  );
+  app.post('/api/items/merge', async (req) => pipeline.merge(parseBody(mergeSchema, req.body, 'invalid_merge').ids));
+  app.post<{ Params: { id: string } }>('/api/items/:id/split', async (req) =>
+    pipeline.split(req.params.id, parseBody(splitSchema, req.body, 'invalid_split').photoIds),
+  );
+  app.post<{ Params: { id: string } }>('/api/items/:id/listing', async (req) =>
+    pipeline.writeListing(req.params.id, parseBody(listingSchema, req.body ?? {}, 'invalid_request').regenerate ?? false),
+  );
+  app.post<{ Params: { id: string; photoId: string } }>('/api/items/:id/photos/:photoId/enhance', async (req) =>
+    pipeline.enhancePhoto(req.params.id, req.params.photoId, parseBody(enhanceSchema, req.body, 'invalid_request').method),
+  );
   app.post<{ Params: { id: string } }>('/api/items/:id/retry', async (req) => pipeline.retry(req.params.id));
   app.delete<{ Params: { id: string } }>('/api/items/:id', async (req, reply) => {
     await pipeline.delete(req.params.id);
@@ -258,8 +299,14 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
     },
   });
 
-  app.get<{ Params: { file: string } }>('/media/:file', async (req, reply) => {
-    if (!MEDIA_NAME.test(req.params.file)) throw new AppError('not_found', 'File not found', 404);
+  app.get<{ Params: { file: string }; Querystring: { download?: string } }>('/media/:file', async (req, reply) => {
+    const photoId = MEDIA_NAME.exec(req.params.file)?.[1];
+    if (!photoId) throw new AppError('not_found', 'File not found', 404);
+    if (req.query.download === '1') {
+      const name = downloadName(store.findByPhoto(photoId), photoId);
+      const ascii = name.normalize('NFKD').replace(/[^\x20-\x7e]/g, '');
+      reply.header('content-disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+    }
     return reply.sendFile(req.params.file, images.dir);
   });
 

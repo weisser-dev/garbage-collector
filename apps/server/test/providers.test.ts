@@ -4,20 +4,23 @@ import { DEFAULT_SETTINGS, type Settings } from '@gc/shared';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { claudeArgs, claudeInput, parseClaudeOutput } from '../src/providers/claude-cli.js';
-import { codexArgs, parseCodexOutput } from '../src/providers/codex-cli.js';
+import { codexArgs, codexThreadId, parseCodexOutput } from '../src/providers/codex-cli.js';
 import {
   anthropicBody, ollamaBody, openaiBody, openaiKeyFor, parseAnthropic, parseOllama, parseOpenai,
 } from '../src/providers/http.js';
 import { parseRelevance, Providers } from '../src/providers/index.js';
+import type { Provider } from '../src/providers/types.js';
 import { cliEnv, parseJsonText, run } from '../src/providers/util.js';
-import { loadSkill } from '../src/skill.js';
+import { loadSkills } from '../src/skill.js';
 import { comparable, tempDir } from './helpers.js';
 
-const skill = loadSkill(loadConfig({}).skillDir);
+const skills = loadSkills(loadConfig({}).skillsDir);
+const skill = skills.appraise;
+const image = Buffer.from('ABC'); // QUJD
 const valid = {
   name: ' Bosch  PSB 500 ', brand: 'Bosch', model: null, category: 'Elektrowerkzeug', condition: 'used',
   conditionNotes: { de: 'a', en: 'b' }, summary: { de: 'c', en: 'd' }, searchQueries: ['bosch psb 500', 'bosch psb 500', 'x', 'y', 'z'],
-  confidence: 0.9,
+  confidence: 0.9, checks: [],
 };
 const req = { task: 'identify' as const, system: 'SYS', prompt: 'PROMPT', schema: { type: 'object' } };
 const signal = new AbortController().signal;
@@ -29,7 +32,7 @@ describe('skill output validation', () => {
   it('normalises a valid answer', () => {
     expect(skill.parse(valid)).toEqual({
       name: 'Bosch PSB 500', brand: 'Bosch', category: 'Elektrowerkzeug', condition: 'used',
-      conditionNotes: { de: 'a', en: 'b' }, summary: { de: 'c', en: 'd' }, searchQueries: ['bosch psb 500', 'x', 'y'], confidence: 0.9,
+      conditionNotes: { de: 'a', en: 'b' }, summary: { de: 'c', en: 'd' }, searchQueries: ['bosch psb 500', 'x', 'y'], confidence: 0.9, checks: [],
     });
   });
   it('repairs confidence and missing queries', () => {
@@ -38,6 +41,7 @@ describe('skill output validation', () => {
   });
   it.each([
     ['wrong enum', { ...valid, condition: 'mint' }],
+    ['a check without a question', { ...valid, checks: [{ id: 'a', ifNo: 'defective', discountPct: null, seenInPhotos: null }] }],
     ['missing field', { ...valid, summary: undefined }],
     ['extra field', { ...valid, price: 5 }],
     ['empty name', { ...valid, name: ' ' }],
@@ -55,7 +59,7 @@ describe('claude-cli', () => {
     expect(args.join(' ')).not.toMatch(/dangerously|bypass|add-dir/);
   });
   it('sends the image inline', () => {
-    const line = claudeInput('PROMPT', 'QUJD');
+    const line = claudeInput('PROMPT', [image]);
     expect(line.trimEnd()).not.toContain('\n');
     expect(JSON.parse(line).message.content[0].source).toEqual({ type: 'base64', media_type: 'image/jpeg', data: 'QUJD' });
   });
@@ -73,12 +77,19 @@ describe('claude-cli', () => {
 
 describe('codex-cli', () => {
   it('runs read-only without shell or web, and ends the image list', () => {
-    const args = codexArgs({ cwd: '/w', schemaPath: '/w/schema.json', imagePath: '/i.jpg', model: 'm' });
+    const args = codexArgs({ cwd: '/w', schemaPath: '/w/schema.json', imagePaths: ['/1.jpg', '/2.jpg'], model: 'm' });
     const joined = args.join(' ');
     expect(joined).toContain('--sandbox read-only');
     expect(joined).toContain('--disable shell_tool --disable unified_exec');
     expect(joined).toContain('web_search="disabled"');
-    expect(args.slice(-3)).toEqual(['--image', '/i.jpg', '-']);
+    expect(joined).toContain('--disable image_generation');
+    expect(args.slice(-5)).toEqual(['--image', '/1.jpg', '--image', '/2.jpg', '-']);
+    expect(codexArgs({ cwd: '/w', imageTool: true }).join(' ')).not.toContain('image_generation');
+  });
+  it('only accepts a well-formed thread id as a folder name', () => {
+    const line = (id: string) => JSON.stringify({ type: 'thread.started', thread_id: id });
+    expect(codexThreadId(line('01a2b6fa-6115-7203-9033-4b5d5383eafc'))).toBe('01a2b6fa-6115-7203-9033-4b5d5383eafc');
+    expect(codexThreadId(line('../../x'))).toBeUndefined();
   });
   it('takes the last agent message', () => {
     const msg = (text: string) => JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } });
@@ -87,9 +98,86 @@ describe('codex-cli', () => {
   });
 });
 
+describe('checks from the model', () => {
+  it('normalises ids, percentages and duplicates, and keeps at most four', () => {
+    const raw = (id: string, extra: object = {}) => ({
+      id, question: { de: 'Geht es an?', en: 'Does it power on?' }, ifNo: 'defective', discountPct: null, seenInPhotos: null, ...extra,
+    });
+    const checks = skill.parse({
+      ...valid,
+      checks: [
+        raw('Powers On!', { discountPct: 50 }), raw('powers-on'), raw('??'),
+        raw('cable', { ifNo: 'discount', discountPct: 200, seenInPhotos: 'yes' }), raw('lid', { ifNo: 'discount' }), raw('x'), raw('y'),
+      ],
+    }).checks;
+    expect(checks.map((c) => [c.id, c.ifNo, c.discountPct, c.seenInPhotos])).toEqual([
+      ['powers-on', 'defective', undefined, undefined], ['cable', 'discount', 90, 'yes'],
+      ['lid', 'discount', 20, undefined], ['x', 'defective', undefined, undefined],
+    ]);
+  });
+});
+
+describe('several photos', () => {
+  it('numbers them so that the answer can refer to them', () => {
+    const content = JSON.parse(claudeInput('P', [image, image])).message.content;
+    expect(content.map((c: { type: string; text?: string }) => c.text ?? c.type)).toEqual(['Photo 1:', 'image', 'Photo 2:', 'image', 'P']);
+  });
+});
+
+describe('escalation', () => {
+  type Reply = object | Error;
+  function setup(replies: Record<string, Reply>, belowConfidence = 0.8) {
+    const asked: string[] = [];
+    const fake: Provider = {
+      id: 'mock', supportsVision: true, defaultModel: 'small',
+      availability: async () => ({ available: true }),
+      runJson: async ({ model = 'small', images }) => {
+        asked.push(`${model}:${images?.length}`);
+        const reply = replies[model]!;
+        if (reply instanceof Error) throw reply;
+        return { ...valid, ...reply };
+      },
+    };
+    const providers = new Providers({ env: {}, skills, timeoutMs: 1000, fetch, override: [fake] });
+    const settings: Settings = structuredClone(DEFAULT_SETTINGS);
+    settings.ai.identify = { provider: 'mock' };
+    settings.ai.escalation = { enabled: true, belowConfidence, to: { provider: 'mock', model: 'large' } };
+    return { asked, settings, run: () => providers.identify([image, image], 2, settings, signal) };
+  }
+
+  it('is not used at or above the limit', async () => {
+    const { run, asked } = setup({ small: { confidence: 0.8 } });
+    expect((await run()).identifiedBy).toEqual({ provider: 'mock', model: 'small' });
+    expect(asked).toEqual(['small:2']);
+  });
+  it('sends all photos to the second model below the limit and uses its answer', async () => {
+    const { run, asked } = setup({ small: { confidence: 0.79 }, large: { confidence: 0.6, name: 'Better' } });
+    expect(await run()).toMatchObject({
+      identification: { name: 'Better', confidence: 0.6 },
+      identifiedBy: { model: 'large', escalatedFrom: { provider: 'mock', model: 'small', confidence: 0.79 } },
+    });
+    expect(asked).toEqual(['small:2', 'large:2']);
+  });
+  it('keeps the first answer when the second call fails', async () => {
+    const { run } = setup({ small: { confidence: 0.3 }, large: new Error('limit') });
+    const result = await run();
+    expect(result.identification.confidence).toBe(0.3);
+    expect(result.identifiedBy).toEqual({ provider: 'mock', model: 'small' });
+  });
+  it('does not ask the same model twice, nor when disabled', async () => {
+    const same = setup({ small: { confidence: 0.3 } });
+    same.settings.ai.escalation.to = { provider: 'mock', model: 'small' };
+    await same.run();
+    const off = setup({ small: { confidence: 0.3 } });
+    off.settings.ai.escalation.enabled = false;
+    await off.run();
+    expect([same.asked, off.asked]).toEqual([['small:2'], ['small:2']]);
+  });
+});
+
 describe('http providers', () => {
   it('builds the Anthropic request and parses the answer', () => {
-    expect(anthropicBody(req, 'm', 'QUJD')).toMatchObject({
+    expect(anthropicBody({ ...req, images: [image] }, 'm')).toMatchObject({
       model: 'm', system: 'SYS', output_config: { format: { type: 'json_schema', schema: req.schema } },
       messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', data: 'QUJD' } }, { type: 'text', text: 'PROMPT' }] }],
     });
@@ -98,13 +186,13 @@ describe('http providers', () => {
     expect(() => parseAnthropic({ stop_reason: 'max_tokens', content: [] })).toThrow(/cut off/);
   });
   it('builds the OpenAI-compatible request and parses the answer', () => {
-    const body = openaiBody(req, 'm', 'QUJD');
+    const body = openaiBody({ ...req, images: [image] }, 'm');
     expect(body.messages[1]!.content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,QUJD' } });
     expect(body.response_format.json_schema).toMatchObject({ strict: true, schema: req.schema });
     expect(parseOpenai({ choices: [{ message: { content: '{"a":1}' } }] })).toEqual({ a: 1 });
   });
   it('builds the Ollama request and parses the answer', () => {
-    expect(ollamaBody(req, 'm', 'QUJD')).toMatchObject({ stream: false, format: req.schema, messages: [{ role: 'system' }, { images: ['QUJD'] }] });
+    expect(ollamaBody({ ...req, images: [image] }, 'm')).toMatchObject({ stream: false, format: req.schema, messages: [{ role: 'system' }, { images: ['QUJD'] }] });
     expect(parseOllama({ message: { content: '```json\n{"a":1}\n```' } })).toEqual({ a: 1 });
     expect(() => parseOllama({ error: 'model not found' })).toThrow('model not found');
   });
@@ -150,7 +238,7 @@ describe('relevance check', () => {
   it('sends listing titles as JSON data over the configured provider, and nothing for "mock"', async () => {
     const bodies: { messages: { content: string }[] }[] = [];
     const providers = new Providers({
-      env: {}, skill, timeoutMs: 1000,
+      env: {}, skills, timeoutMs: 1000,
       fetch: async (_url, init) => {
         bodies.push(JSON.parse(String(init!.body)));
         return Response.json({ message: { content: '{"results":[{"index":0,"reason":"wanted"}]}' } });

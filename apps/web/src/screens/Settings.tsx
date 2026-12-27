@@ -1,19 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type { Language, ProviderId, ProviderInfo, Settings, SourceInfo } from '@gc/shared';
+import type { Language, ProviderChoice, ProviderId, ProviderInfo, Settings, SourceInfo } from '@gc/shared';
+import { providerNames } from '../explain';
 import { api, HttpError, isUnreachable } from '../api';
 import { languages, useI18n } from '../i18n';
 import { Loading, Notice, Unreachable } from '../components/Notice';
 
-const providerNames: Record<ProviderId, string> = {
-  'claude-cli': 'Claude (CLI)',
-  'codex-cli': 'Codex (CLI)',
-  ollama: 'Ollama',
-  'anthropic-api': 'Anthropic API',
-  'openai-compatible': 'OpenAI-compatible',
-  mock: 'Mock',
-};
-
-const tasks = ['identify', 'relevance', 'text'] as const;
+/** The services that are selected somewhere, so their problems are shown next to the choice. */
+const chosen = (ai: Settings['ai']) => [ai.identify, ai.escalation.to, ai.grouping, ai.relevance, ai.text].map((c) => c.provider);
+const claudeModels = ['haiku', 'sonnet', 'opus'];
 
 /** Number fields are edited as text so that they can be empty while typing. */
 const numberFields = {
@@ -23,6 +17,7 @@ const numberFields = {
   undercutEur: (s: Settings) => s.undercutEur,
   delaySeconds: (s: Settings) => s.sources.kleinanzeigen.minDelayMs / 1000,
   cacheHours: (s: Settings) => s.sources.kleinanzeigen.cacheHours,
+  escalationPct: (s: Settings) => Math.round(s.ai.escalation.belowConfidence * 100),
 };
 type NumberKey = keyof typeof numberFields;
 
@@ -70,7 +65,7 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
     const invalid: NumberKey[] = [];
     for (const key of Object.keys(numberFields) as NumberKey[]) {
       const n = Number(numbers[key].trim().replace(',', '.'));
-      if (numbers[key].trim() === '' || !(n >= 0)) invalid.push(key);
+      if (numbers[key].trim() === '' || !(n >= 0) || (key === 'escalationPct' && n > 100)) invalid.push(key);
       parsed[key] = n;
     }
     setBad(invalid);
@@ -84,6 +79,7 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
         shippingEur: parsed.shippingEur,
         yellowBandPct: parsed.yellowBandPct,
         undercutEur: parsed.undercutEur,
+        ai: { ...draft.ai, escalation: { ...draft.ai.escalation, belowConfidence: parsed.escalationPct / 100 } },
         sources: {
           ...draft.sources,
           kleinanzeigen: {
@@ -140,24 +136,54 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
     );
   };
 
-  const uses = (id: ProviderId) => tasks.some((task) => draft.ai[task].provider === id);
+  const uses = (id: ProviderId) => chosen(draft.ai).includes(id);
+
+  const model = (legend: string, choice: ProviderChoice, onChange: (next: ProviderChoice) => void, options: { vision?: boolean; skip?: boolean } = {}) => {
+    const info = providers.find((p) => p.id === choice.provider);
+    // Photos need a service that can see; keep the current one visible either way.
+    const list = providers.filter((p) => !options.vision || p.supportsVision || p.id === choice.provider);
+    if (!list.some((p) => p.id === choice.provider)) list.unshift({ id: choice.provider, available: true, supportsVision: true });
+    return (
+      <fieldset>
+        <legend>{legend}</legend>
+        <div className="fields-2">
+          <label className="field">
+            <span>{t.settings.service}</span>
+            {/* A model name belongs to one service, so switching clears it. */}
+            <select value={choice.provider} onChange={(e) => onChange({ provider: e.target.value as ProviderId, model: '' })}>
+              {list.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.id === 'mock' ? (options.skip ? t.settings.skipCheck : t.settings.testMode) : providerNames[p.id]}
+                  {p.available ? '' : ` (${t.settings.unavailable})`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>{t.settings.modelLabel}</span>
+            <input
+              value={choice.model ?? ''}
+              placeholder={info?.defaultModel ?? t.settings.modelDefault}
+              list={choice.provider === 'claude-cli' || choice.provider === 'anthropic-api' ? 'claude-models' : undefined}
+              autoCapitalize="off"
+              spellCheck={false}
+              onChange={(e) => onChange({ ...choice, model: e.target.value })}
+            />
+          </label>
+        </div>
+        {info && !info.available && <p className="error-text">{info.detail ?? t.settings.unavailable}</p>}
+      </fieldset>
+    );
+  };
+  const ai = (next: Partial<Settings['ai']>) => change({ ai: { ...draft.ai, ...next } });
+  const escalation = draft.ai.escalation;
 
   return (
     <form className="settings" onSubmit={save} noValidate>
       <h1>{t.settings.title}</h1>
 
       <section className="panel">
-        <h2>{t.settings.general}</h2>
-        <label className="field">
-          <span>{t.settings.language}</span>
-          <select value={draft.language} onChange={(e) => change({ language: e.target.value as Language })}>
-            {Object.entries(languages).map(([code, l]) => (
-              <option key={code} value={code}>
-                {l.label}
-              </option>
-            ))}
-          </select>
-        </label>
+        <h2>{t.settings.priceRules}</h2>
         {number('thresholdEur', t.settings.threshold, t.settings.thresholdHint)}
         <fieldset>
           <legend>{t.settings.shippingBy}</legend>
@@ -178,48 +204,25 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
 
       <section className="panel">
         <h2>{t.settings.ai}</h2>
+        <p>{t.settings.aiSteps}</p>
         <p className="muted">{t.settings.aiHint}</p>
         {listsFailed && <Notice tone="error">{t.settings.listsFailed}</Notice>}
-        {tasks.map((task) => {
-          const choice = draft.ai[task];
-          const info = providers.find((p) => p.id === choice.provider);
-          // Photos need a provider that can see; keep the current one visible either way.
-          const options = providers.filter((p) => task !== 'identify' || p.supportsVision || p.id === choice.provider);
-          if (!options.some((p) => p.id === choice.provider)) {
-            options.unshift({ id: choice.provider, available: true, supportsVision: true });
-          }
-          const set = (next: Partial<typeof choice>) => change({ ai: { ...draft.ai, [task]: { ...choice, ...next } } });
-          return (
-            <fieldset key={task}>
-              <legend>{t.settings[task === 'identify' ? 'taskIdentify' : task === 'relevance' ? 'taskRelevance' : 'taskText']}</legend>
-              <div className="fields-2">
-                <label className="field">
-                  <span>{t.settings.service}</span>
-                  {/* A model name belongs to one service, so switching clears it. */}
-                  <select value={choice.provider} onChange={(e) => set({ provider: e.target.value as ProviderId, model: '' })}>
-                    {options.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.id === 'mock' ? (task === 'relevance' ? t.settings.skipCheck : t.settings.testMode) : providerNames[p.id]}
-                        {p.available ? '' : ` (${t.settings.unavailable})`}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  <span>{t.settings.modelLabel}</span>
-                  <input
-                    value={choice.model ?? ''}
-                    placeholder={info?.defaultModel ?? t.settings.modelDefault}
-                    autoCapitalize="off"
-                    spellCheck={false}
-                    onChange={(e) => set({ model: e.target.value })}
-                  />
-                </label>
-              </div>
-              {info && !info.available && <p className="error-text">{info.detail ?? t.settings.unavailable}</p>}
-            </fieldset>
-          );
-        })}
+        <datalist id="claude-models">
+          {claudeModels.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+        {model(t.settings.taskIdentify, draft.ai.identify, (identify) => ai({ identify }), { vision: true })}
+        {check(escalation.enabled, t.settings.escalate, (enabled) => ai({ escalation: { ...escalation, enabled } }), t.settings.escalateNote)}
+        {escalation.enabled && (
+          <div className="second-step">
+            {number('escalationPct', t.settings.escalateBelow)}
+            {model(t.settings.taskSecond, escalation.to, (to) => ai({ escalation: { ...escalation, to } }), { vision: true })}
+          </div>
+        )}
+        {model(t.settings.taskGrouping, draft.ai.grouping, (grouping) => ai({ grouping }), { vision: true })}
+        {model(t.settings.taskText, draft.ai.text, (text) => ai({ text }))}
+        {model(t.settings.taskRelevance, draft.ai.relevance, (relevance) => ai({ relevance }), { skip: true })}
         {providers.some((p) => !p.available && !uses(p.id)) && (
           <ul className="unavailable muted">
             {providers
@@ -257,6 +260,20 @@ export function SettingsScreen({ onSaved }: { onSaved: (settings: Settings) => v
           change({ sources: { ...draft.sources, ebay: { ...draft.sources.ebay, enabled } } }),
         )}
         {sourceNote('ebay')}
+      </section>
+
+      <section className="panel">
+        <h2>{t.settings.general}</h2>
+        <label className="field">
+          <span>{t.settings.language}</span>
+          <select value={draft.language} onChange={(e) => change({ language: e.target.value as Language })}>
+            {Object.entries(languages).map(([code, l]) => (
+              <option key={code} value={code}>
+                {l.label}
+              </option>
+            ))}
+          </select>
+        </label>
       </section>
 
       <div className="save-bar">

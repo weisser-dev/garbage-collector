@@ -18,8 +18,7 @@ const providerChoice = z.object({
     .string()
     .trim()
     .regex(/^(?:[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99})?$/, 'invalid model name')
-    .optional()
-    .transform((v) => v || undefined),
+    .optional(),
 });
 
 const settingsSchema = z.object({
@@ -33,6 +32,8 @@ const settingsSchema = z.object({
   outlierMedianFraction: z.number().min(0).max(1),
   ai: z.object({
     identify: providerChoice,
+    escalation: z.object({ enabled: z.boolean(), belowConfidence: z.number().min(0).max(1), to: providerChoice }),
+    grouping: providerChoice,
     text: providerChoice,
     relevance: providerChoice,
     ollamaUrl: httpUrl,
@@ -61,8 +62,9 @@ function deepMerge(base: unknown, patch: unknown): unknown {
     if (key === '__proto__') continue;
     out[key] = deepMerge(base[key], value);
   }
-  // Switching the provider without naming a model must not keep the other provider's model.
-  if ('provider' in patch && !('model' in patch) && patch.provider !== base.provider) delete out.model;
+  // Switching the provider without naming a model must not keep the other provider's model. "" means "provider
+  // default" and, unlike a missing value, survives being merged over DEFAULT_SETTINGS after a restart.
+  if ('provider' in patch && !('model' in patch) && patch.provider !== base.provider) out.model = '';
   return out;
 }
 

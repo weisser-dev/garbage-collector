@@ -1,6 +1,6 @@
 {
   "name": "garbage-collector",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Appraise estate and barn finds from photos: what is it, what does it sell for used, is it worth listing.",
   "license": "MIT",

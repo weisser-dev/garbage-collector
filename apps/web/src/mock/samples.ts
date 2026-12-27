@@ -1,8 +1,16 @@
 /** Sample items for the dev mock and the tests: one per state. */
-import type { Item, Verdict } from '@gc/shared';
+import type { Item, Photo, Verdict } from '@gc/shared';
 
 const picture = (background: string, shape: string) =>
   `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300"><rect width="400" height="300" fill="${background}"/><g fill="#3b3a36">${shape}</g></svg>`)}`;
+
+export const enhancedPicture = picture('#f3efe6', '<rect x="90" y="100" width="220" height="130" rx="14"/><circle cx="200" cy="165" r="52" fill="#8d8d88"/>');
+
+const cutlery = picture('#b9c2c4', '<path d="M120 60v180h18V140c20-8 20-60 0-80zM190 60v70a18 18 0 0 0 12 17v93h18v-93a18 18 0 0 0 12-17V60h-10v60h-6V60h-10v60h-6V60zM270 60c-28 0-28 70-6 80v100h14V140c24-10 20-80-8-80z"/>');
+const ipod = picture('#cdbfc4', '<rect x="140" y="40" width="120" height="220" rx="18"/><rect x="155" y="56" width="90" height="80" fill="#8d8d88"/><circle cx="200" cy="195" r="42" fill="#e8e6e0"/>');
+const pad = picture('#b6c4b4', '<path d="M110 100h180c45 0 65 140 35 145s-55-55-80-55h-90c-25 0-50 60-80 55s-10-145 35-145z"/>');
+
+export const photo = (id: string, image: string, name = `IMG_${id}.jpg`): Photo => ({ id, originalName: name, imageUrl: image, thumbUrl: image });
 
 const camera = picture('#c9b9a0', '<rect x="90" y="100" width="220" height="130" rx="14"/><rect x="150" y="75" width="80" height="30"/><circle cx="200" cy="165" r="52" fill="#8d8d88"/><circle cx="200" cy="165" r="28"/>');
 const lamp = picture('#aab8ae', '<path d="M140 70h120l40 90H100z"/><rect x="190" y="160" width="20" height="90"/><rect x="140" y="245" width="120" height="16"/>');
@@ -20,7 +28,7 @@ const offer = (n: number, title: string, priceEur: number, relevant = true, excl
 
 function make(id: string, minute: number, image: string, extra: Partial<Item>): Item {
   const at = new Date(Date.UTC(2026, 11, 27, 10, minute)).toISOString();
-  return { id, batchId: 'mock', createdAt: at, updatedAt: at, status: 'done', originalName: `IMG_${id}.jpg`, imageUrl: image, thumbUrl: image, sources: [], manual: [], ...extra };
+  return { id, batchId: 'mock', createdAt: at, updatedAt: at, status: 'done', originalName: `IMG_${id}.jpg`, imageUrl: image, thumbUrl: image, photos: [photo(`${id}-1`, image)], checkAnswers: {}, sources: [], manual: [], ...extra };
 }
 
 function priced(id: string, minute: number, image: string, name: string, brand: string, verdict: Verdict, min: number, max: number): Item {
@@ -34,9 +42,10 @@ function priced(id: string, minute: number, image: string, name: string, brand: 
       conditionNotes: { de: 'Leichte Gebrauchsspuren, soweit sichtbar vollständig.', en: 'Light wear, complete as far as visible.' },
       summary: { de: `Gebrauchter Gegenstand: ${name}.`, en: `Used item: ${name}.` },
       searchQueries: [`${brand} ${name}`, name],
-      confidence: verdict === 'green' ? 0.92 : 0.64,
+      confidence: verdict === 'green' ? 0.92 : 0.84,
+      checks: [],
     },
-    identifiedBy: { provider: 'claude-cli', model: 'sonnet' },
+    identifiedBy: { provider: 'claude-cli', model: 'haiku' },
     sources: [
       {
         source: 'kleinanzeigen',
@@ -65,12 +74,51 @@ function priced(id: string, minute: number, image: string, name: string, brand: 
       verdict,
       saleChance: verdict === 'green' ? 'high' : verdict === 'yellow' ? 'medium' : 'low',
       saleChanceScore: verdict === 'green' ? 0.8 : 0.4,
+      basis: 'working',
+      basePriceEur: min - 1,
+      adjustments: [],
+      untestedCheckIds: [],
     },
   });
 }
 
+/** Electronics with several photos, open questions and a second opinion. */
+function ipodItem(): Item {
+  const item = priced('ipod', 12, ipod, 'iPod Classic 80 GB', 'Apple', 'green', 60, 95);
+  item.photos = [photo('ipod-1', ipod), photo('ipod-2', enhancedPicture), photo('ipod-3', box), photo('ipod-4', ipod)];
+  item.identification!.confidence = 0.91;
+  item.identification!.checks = [
+    { id: 'powers-on', question: { de: 'Geht er an?', en: 'Does it power on?' }, ifNo: 'defective' },
+    { id: 'cable', question: { de: 'Ladekabel dabei?', en: 'Charging cable included?' }, ifNo: 'discount', discountPct: 20, seenInPhotos: 'no' },
+  ];
+  item.identifiedBy = { provider: 'claude-cli', model: 'sonnet', escalatedFrom: { provider: 'claude-cli', model: 'haiku', confidence: 0.62 } };
+  item.valuation = { ...item.valuation!, realisticPriceEur: 47, basePriceEur: 59, adjustments: [{ checkId: 'cable', pct: 20 }], untestedCheckIds: ['powers-on'] };
+  return item;
+}
+
+function cutleryItem(): Item {
+  const item = priced('cutlery', 11, cutlery, 'Besteck-Set 30-teilig', 'WMF', 'yellow', 23, 80);
+  item.photos = [photo('cutlery-1', cutlery), photo('cutlery-2', box), photo('cutlery-3', cutlery)];
+  item.groupingNote = 'Not sure whether the third photo belongs to this set.';
+  item.identification!.checks = [{ id: 'complete', question: { de: 'Vollständig?', en: 'Complete?' }, ifNo: 'discount', discountPct: 30 }];
+  return item;
+}
+
+function controllerItem(): Item {
+  const item = priced('controller', 10, pad, 'Xbox Controller', 'Microsoft', 'red', 13, 30);
+  item.identification!.checks = [{ id: 'powers-on', question: { de: 'Geht er mit Batterien an?', en: 'Does it turn on with batteries?' }, ifNo: 'defective' }];
+  item.checkAnswers = { 'powers-on': 'no' };
+  item.valuation = { ...item.valuation!, realisticPriceEur: 5, basePriceEur: 5, basis: 'defective', basisEstimated: true };
+  return item;
+}
+
 export function sampleItems(): Item[] {
   return [
+    ipodItem(),
+    cutleryItem(),
+    controllerItem(),
+    make('waiting', 14, box, { status: 'waiting', batchId: 'left-over' }),
+    make('grouping', 13, cutlery, { status: 'grouping', batchId: 'sorting' }),
     make('queued', 9, box, { status: 'queued' }),
     make('identifying', 8, mug, { status: 'identifying' }),
     make('pricing', 7, lamp, {
@@ -80,7 +128,7 @@ export function sampleItems(): Item[] {
     priced('green', 6, camera, 'Spiegelreflexkamera', 'Canon', 'green', 66, 140),
     priced('yellow', 5, lamp, 'Schreibtischlampe Messing', 'Hala', 'yellow', 22, 45),
     priced('red', 4, mug, 'Kaffeebecher', 'Villeroy & Boch', 'red', 5, 12),
-    make('unknown', 3, box, { valuation: { comparableCount: 0, offerCount: 0, minPriceEur: 0, maxPriceEur: 0, medianPriceEur: 0, realisticPriceEur: 0, effectiveThresholdEur: 20, verdict: 'unknown', saleChance: 'low', saleChanceScore: 0 } }),
+    make('unknown', 3, box, { valuation: { comparableCount: 0, offerCount: 0, minPriceEur: 0, maxPriceEur: 0, medianPriceEur: 0, realisticPriceEur: 0, effectiveThresholdEur: 20, verdict: 'unknown', saleChance: 'low', saleChanceScore: 0, basis: 'working', basePriceEur: 0, adjustments: [], untestedCheckIds: [] } }),
     make('error', 2, box, { status: 'error', error: { code: 'provider-failed', message: 'The model did not return a usable answer.' } }),
   ];
 }

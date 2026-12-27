@@ -2,7 +2,9 @@ import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent } fro
 import { useI18n } from '../i18n';
 import { CameraIcon, PhotosIcon } from '../components/Icons';
 import { Notice } from '../components/Notice';
-import type { QueueEntry, UploadQueue } from '../queue/queue';
+import type { Grouping, QueueEntry, UploadQueue } from '../queue/queue';
+
+const groupings: Grouping[] = ['auto', 'separate', 'together'];
 
 const isImage = (file: File) => file.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif|gif|avif)$/i.test(file.name);
 
@@ -19,7 +21,7 @@ function Preview({ entry }: { entry: QueueEntry }) {
 
 export function Capture({ queue }: { queue: UploadQueue }) {
   const { t } = useI18n();
-  const { entries, sent, total, persisted } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
+  const { drafts, grouping, entries, sent, total, persisted } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   const [skipped, setSkipped] = useState(0);
   const [dragging, setDragging] = useState(false);
   const camera = useRef<HTMLInputElement>(null);
@@ -31,7 +33,6 @@ export function Capture({ queue }: { queue: UploadQueue }) {
     setSkipped(files.length - images.length);
     if (images.length === 0) return;
     await queue.add(images.map((f) => ({ name: f.name, blob: f })));
-    await queue.flush();
   };
 
   const onDrop = (event: DragEvent) => {
@@ -90,7 +91,39 @@ export function Capture({ queue }: { queue: UploadQueue }) {
       </section>
 
       {skipped > 0 && <Notice tone="error">{t.capture.notImages(skipped)}</Notice>}
-      {!persisted && open && <Notice tone="error">{t.capture.notStored}</Notice>}
+      {!persisted && (open || drafts.length > 0) && <Notice tone="error">{t.capture.notStored}</Notice>}
+
+      {drafts.length > 0 && (
+        <section className="panel drafts">
+          <h2 aria-live="polite">{t.capture.draftTitle(drafts.length)}</h2>
+          <p className="muted">{t.capture.draftHint}</p>
+          <ul className="draft-grid">
+            {drafts.map((entry) => (
+              <li key={entry.id}>
+                <Preview entry={entry} />
+                <button type="button" aria-label={t.capture.removePhoto(entry.name)} onClick={() => void queue.remove(entry.id)}>
+                  <span aria-hidden="true">×</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          <fieldset>
+            <legend>{t.capture.groupingTitle}</legend>
+            {groupings.map((option) => (
+              <label key={option} className="option">
+                <input type="radio" name="grouping" checked={grouping === option} onChange={() => void queue.setGrouping(option)} />
+                <span>
+                  <strong>{t.capture.grouping[option].label}</strong>
+                  <small className="muted">{t.capture.grouping[option].hint}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          <button type="button" className="button button-primary button-big" onClick={() => void queue.send()}>
+            {t.capture.send(drafts.length)}
+          </button>
+        </section>
+      )}
 
       <div aria-live="polite">
         {open && (
@@ -108,7 +141,7 @@ export function Capture({ queue }: { queue: UploadQueue }) {
                   <div className="queue-text">
                     <span className="queue-name">{entry.name}</span>
                     <span className={entry.state === 'failed' ? 'error-text' : 'muted'}>
-                      {t.capture[entry.state]}
+                      {entry.state !== 'draft' && t.capture[entry.state]}
                       {entry.error ? `: ${entry.error}` : ''}
                     </span>
                   </div>
@@ -132,7 +165,7 @@ export function Capture({ queue }: { queue: UploadQueue }) {
             )}
           </section>
         )}
-        {!open && sent > 0 && (
+        {!open && sent > 0 && drafts.length === 0 && (
           <Notice>
             <span>{t.capture.allSent(sent)}</span> <a href="#/results">{t.capture.showResults}</a>
           </Notice>

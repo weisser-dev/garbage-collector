@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
+import type { Provider } from '../src/providers/types.js';
 import type { PriceSource } from '../src/sources/types.js';
 import { cleanup, comparable, sourceResult, tempDir } from './helpers.js';
 
@@ -19,23 +20,26 @@ function fakeSource(search: PriceSource['search']): PriceSource {
   return { id: 'kleinanzeigen', info: () => ({ id: 'kleinanzeigen', enabled: true, configured: true }), search };
 }
 
-async function start(opts: { dataDir?: string; webDir?: string; search?: PriceSource['search'] } = {}) {
+const MOCK = { provider: 'mock' as const };
+const MOCK_AI = { identify: MOCK, escalation: { to: MOCK }, grouping: MOCK, text: MOCK, relevance: MOCK };
+
+async function start(opts: { dataDir?: string; webDir?: string; search?: PriceSource['search']; providers?: Provider[] } = {}) {
   const dataDir = opts.dataDir ?? tempDir();
   const search = vi.fn(opts.search ?? (async (q: string[]) => sourceResult([30, 40, 50], { query: q[0], totalOffers: 80 })));
   const app = await buildApp(
     loadConfig({ GC_DATA_DIR: dataDir, GC_WEB_DIR: opts.webDir ?? '/nonexistent' }),
-    { sources: [fakeSource(search)], fetch: async () => { throw new Error('no network in tests'); } },
+    { sources: [fakeSource(search)], providers: opts.providers, fetch: async () => { throw new Error('no network in tests'); } },
   );
   cleanup(() => app.close());
-  await app.inject({ method: 'PUT', url: '/api/settings', payload: { ai: { identify: { provider: 'mock' }, relevance: { provider: 'mock' } } } });
+  await app.inject({ method: 'PUT', url: '/api/settings', payload: { ai: MOCK_AI } });
   return { app, dataDir, search };
 }
 type App = Awaited<ReturnType<typeof start>>['app'];
 
 async function upload(app: App, files: { name?: string; data: Buffer }[], fields: Record<string, string> = {}, field = 'images') {
   const form = new FormData();
-  for (const f of files) form.append(field, new Blob([new Uint8Array(f.data)], { type: 'image/jpeg' }), f.name ?? 'a.jpg');
   for (const [k, v] of Object.entries(fields)) form.append(k, v);
+  for (const f of files) form.append(field, new Blob([new Uint8Array(f.data)], { type: 'image/jpeg' }), f.name ?? 'a.jpg');
   const req = new Request('http://x/', { method: 'POST', body: form });
   return app.inject({
     method: 'POST', url: '/api/items',
@@ -206,4 +210,224 @@ it('serves the PWA with a fallback for client routes only', async () => {
   expect((await app.inject('/assets/a.js')).headers['cache-control']).toContain('immutable');
   expect((await app.inject('/assets/missing.js')).statusCode).toBe(404);
   expect((await app.inject('/api/nope')).json().error.code).toBe('not_found');
+});
+
+// --- Several photos per item ---------------------------------------------------------------------------------------
+
+const post = async (app: App, url: string, payload: object = {}) => app.inject({ method: 'POST', url, payload });
+const COLORS = ['#101010', '#303030', '#505050', '#707070', '#909090'];
+
+/** Uploads n held photos named 0.jpg, 1.jpg, ... and returns their items in upload order. */
+async function hold(app: App, n: number, batchId = 'b') {
+  const files = await Promise.all(COLORS.slice(0, n).map(async (c, i) => ({ name: `${i}.jpg`, data: await photo(c, 500) })));
+  return (await upload(app, files, { batchId, hold: '1' })).json<Item[]>();
+}
+const names = (i: Item) => i.photos.map((p) => p.originalName).join('');
+const batch = async (app: App, id = 'b') => (await app.inject(`/api/items?batchId=${id}`)).json<Item[]>();
+const allDone = (app: App) =>
+  vi.waitFor(async () => {
+    const items = await batch(app);
+    if (!items.every((i) => i.status === 'done')) throw new Error(items.map((i) => i.status).join());
+    return items.reverse(); // upload order
+  }, 5000);
+
+function fakeAi(group: Provider['runJson']): Provider {
+  return { id: 'ollama', supportsVision: true, availability: async () => ({ available: true }), runJson: group };
+}
+
+it('holds uploads until the batch is processed, one item per photo', async () => {
+  const { app, search } = await start();
+  const items = await hold(app, 2);
+  expect(items.map((i) => [i.status, i.photos.length, i.checkAnswers])).toEqual([['waiting', 1, {}], ['waiting', 1, {}]]);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(search).not.toHaveBeenCalled();
+  const res = await post(app, '/api/batches/b/process', { grouping: 'separate' });
+  expect(res.statusCode).toBe(200);
+  expect(res.json()).toHaveLength(2);
+  expect((await allDone(app)).map(names)).toEqual(['0.jpg', '1.jpg']);
+  // Repeating it is harmless.
+  const again = await post(app, '/api/batches/b/process', { grouping: 'auto' });
+  expect([again.statusCode, again.json<Item[]>().map((i) => i.status)]).toEqual([200, ['done', 'done']]);
+  expect((await post(app, '/api/batches/none/process', { grouping: 'auto' })).json()).toEqual([]);
+  expect((await post(app, '/api/batches/b/process', { grouping: 'x' })).statusCode).toBe(400);
+});
+
+it('processes a batch as one object', async () => {
+  const { app } = await start();
+  const [first] = await hold(app, 3);
+  const res = await post(app, '/api/batches/b/process', { grouping: 'together' });
+  expect(res.json<Item[]>().map((i) => [i.id, names(i)])).toEqual([[first!.id, '0.jpg1.jpg2.jpg']]);
+  const [item] = await allDone(app);
+  expect(item).toMatchObject({ imageUrl: item!.photos[0]!.imageUrl, originalName: '0.jpg' });
+});
+
+it('sorts a batch into objects and announces the merged items', async () => {
+  const { app } = await start();
+  const items = await hold(app, 5);
+  expect((await post(app, '/api/batches/b/process', { grouping: 'auto' })).json<Item[]>().every((i) => i.status === 'grouping')).toBe(true);
+  expect((await post(app, `/api/items/${items[0]!.id}/retry`)).json().error.code).toBe('grouping_in_progress');
+  expect((await allDone(app)).map(names)).toEqual(['0.jpg1.jpg', '2.jpg', '3.jpg4.jpg']);
+  expect((await app.inject(`/api/items/${items[1]!.id}`)).statusCode).toBe(404);
+});
+
+it('does not ask a model about a single waiting photo, and keeps photos apart when grouping fails', async () => {
+  const group = vi.fn(async () => ({ groups: [{ photos: [1, 2], certain: true }, { photos: [2], certain: true }] }));
+  const { app } = await start({ providers: [fakeAi(group)] });
+  await app.inject({ method: 'PUT', url: '/api/settings', payload: { ai: { grouping: { provider: 'ollama' } } } });
+  await hold(app, 1);
+  await post(app, '/api/batches/b/process', { grouping: 'auto' });
+  await allDone(app);
+  expect(group).not.toHaveBeenCalled();
+
+  await hold(app, 2);
+  await post(app, '/api/batches/b/process', { grouping: 'auto' });
+  const items = await allDone(app);
+  expect(items).toHaveLength(3);
+  expect(items.filter((i) => i.groupingNote).map((i) => i.groupingNote)).toEqual(Array(2).fill(expect.stringContaining('photo 2 into two groups')));
+});
+
+it('continues grouping after a restart', async () => {
+  const dataDir = tempDir();
+  const never = fakeAi((req) => new Promise((_r, reject) => req.signal.addEventListener('abort', () => reject(new Error('aborted')))));
+  const first = await start({ dataDir, providers: [never] });
+  await first.app.inject({ method: 'PUT', url: '/api/settings', payload: { ai: { grouping: { provider: 'ollama' } } } });
+  await hold(first.app, 2);
+  await post(first.app, '/api/batches/b/process', { grouping: 'auto' });
+  await first.app.close();
+  const store = new Store(dataDir);
+  expect(store.list('b').map((r) => r.item.status)).toEqual(['grouping', 'grouping']);
+  store.close();
+  const second = await start({ dataDir, providers: [fakeAi(async () => ({ groups: [{ photos: [1, 2], certain: true }] }))] });
+  expect((await allDone(second.app)).map(names)).toEqual(['0.jpg1.jpg']);
+});
+
+it('merges in the given order and splits again', async () => {
+  const { app, dataDir } = await start();
+  const [a, b, c] = (await hold(app, 3)) as [Item, Item, Item];
+  // Held items stay held.
+  expect((await post(app, '/api/items/merge', { ids: [b.id, a.id] })).json()).toMatchObject({ id: b.id, status: 'waiting' });
+  await post(app, '/api/batches/b/process', { grouping: 'separate' });
+  await allDone(app);
+  const merged = (await post(app, '/api/items/merge', { ids: [b.id, c.id] })).json<Item>();
+  expect([merged.id, merged.status, names(merged), merged.identification]).toEqual([b.id, 'queued', '1.jpg0.jpg2.jpg', undefined]);
+  expect((await post(app, '/api/items/merge', { ids: [b.id, b.id] })).statusCode).toBe(400);
+  expect((await post(app, '/api/items/merge', { ids: [b.id, c.id] })).statusCode).toBe(404);
+  await allDone(app);
+
+  const ids = merged.photos.map((p) => p.id);
+  expect((await post(app, `/api/items/${b.id}/split`, { photoIds: ids })).json().error.code).toBe('invalid_split');
+  expect((await post(app, `/api/items/${b.id}/split`, { photoIds: ['x'] })).statusCode).toBe(400);
+  const parts = (await post(app, `/api/items/${b.id}/split`, { photoIds: [ids[0], ids[2]] })).json<Item[]>();
+  expect(parts.map((i) => [names(i), i.status, i.batchId])).toEqual([['0.jpg', 'queued', 'b'], ['1.jpg2.jpg', 'queued', 'b']]);
+  expect(parts[0]!.imageUrl).toBe(a.imageUrl);
+  await allDone(app);
+
+  // Deleting an item removes the files of all its photos and no others.
+  await app.inject({ method: 'DELETE', url: `/api/items/${parts[1]!.id}` });
+  expect(readdirSync(join(dataDir, 'uploads')).sort()).toEqual([`${ids[1]}.jpg`, `${ids[1]}_thumb.jpg`].sort());
+});
+
+it('reorders photos without a new lookup', async () => {
+  const { app, search } = await start();
+  await hold(app, 3);
+  await post(app, '/api/batches/b/process', { grouping: 'together' });
+  const [item] = await allDone(app);
+  const patch = (photoOrder: string[]) => app.inject({ method: 'PATCH', url: `/api/items/${item!.id}`, payload: { photoOrder } });
+  const ids = item!.photos.map((p) => p.id);
+  const res = (await patch([ids[2]!, ids[0]!, ids[1]!])).json<Item>();
+  expect([names(res), res.originalName, res.imageUrl, res.status]).toEqual(['2.jpg0.jpg1.jpg', '2.jpg', item!.photos[2]!.imageUrl, 'done']);
+  expect((await patch([ids[0]!, ids[0]!, ids[1]!])).statusCode).toBe(400);
+  expect((await patch([ids[0]!])).statusCode).toBe(400);
+  expect(search).toHaveBeenCalledTimes(1);
+});
+
+it('uses check answers for the price without a new lookup, and writes a listing', async () => {
+  const { app, search } = await start();
+  const [{ id }] = (await upload(app, [{ name: 'Mühle.jpg', data: await photo() }])).json<[Item]>();
+  const before = await settled(app, id);
+  const url = `/api/items/${id}`;
+  const patch = (payload: object) => app.inject({ method: 'PATCH', url, payload });
+  expect((await patch({ listing: { title: 'x' } })).statusCode).toBe(409);
+  expect((await patch({ checkAnswers: { nope: 'no' } })).json().error.code).toBe('unknown_check');
+  await patch({ identification: { checks: [
+    { id: 'works', question: { de: 'Geht es?', en: 'Works?' }, ifNo: 'defective' },
+    { id: 'lid', question: { de: 'Deckel da?', en: 'Lid?' }, ifNo: 'discount', discountPct: 50, seenInPhotos: 'no' },
+  ] } });
+  expect((await patch({ checkAnswers: { lid: 'no' } })).json()).toMatchObject({
+    checkAnswers: { lid: 'no' }, valuation: { basePriceEur: 29, realisticPriceEur: 14.5, untestedCheckIds: ['works'], verdict: 'red' },
+  });
+  expect(search).toHaveBeenCalledTimes(1);
+
+  const listed = (await post(app, `${url}/listing`)).json<Item>().listing!;
+  expect(listed).toMatchObject({ title: before.identification!.name, priceEur: 15, edited: false, generatedBy: { provider: 'mock' } });
+  expect(listed.description).toContain('Funktion wurde nicht geprüft');
+  expect((await patch({ listing: { title: 'Mein Titel' } })).json().listing).toMatchObject({ title: 'Mein Titel', edited: true, priceEur: 15 });
+  expect((await patch({ listing: { title: 'x'.repeat(66) } })).statusCode).toBe(400);
+  expect((await post(app, `${url}/listing`)).json().listing.title).toBe('Mein Titel');
+  expect((await post(app, `${url}/listing`, { regenerate: true })).json().listing).toMatchObject({ title: listed.title, edited: false });
+
+  const [head, row] = (await app.inject('/api/export.csv')).body.trim().split('\r\n') as [string, string];
+  expect(head).toContain('photo_count');
+  expect(row).toContain('lid: 50 % off');
+});
+
+it('makes an enhanced copy, replaces it, and offers downloads with a readable name', async () => {
+  const { app, dataDir } = await start({ providers: [
+    { ...fakeAi(async () => ({})), id: 'codex-cli', availability: async () => ({ available: false }) },
+  ] });
+  const [created] = (await upload(app, [{ name: 'Mühle.jpg', data: await photo('#446688') }])).json<[Item]>();
+  const item = await settled(app, created.id);
+  const url = `/api/items/${item.id}/photos/${item.photos[0]!.id}/enhance`;
+  const one = (await post(app, url, { method: 'basic' })).json<Item>().photos[0]!;
+  expect(one).toMatchObject({ enhancedBy: 'basic', imageUrl: item.imageUrl });
+  const two = (await post(app, url, { method: 'basic' })).json<Item>().photos[0]!;
+  expect((await app.inject(one.enhancedUrl!)).statusCode).toBe(404);
+  const file = await app.inject(`${two.enhancedUrl}?download=1`);
+  expect((await sharp(file.rawPayload).metadata()).width).toBe(1600);
+  expect(file.headers['content-disposition']).toContain(encodeURIComponent(item.identification!.name));
+  expect((await app.inject(two.enhancedUrl!)).headers['content-disposition']).toBeUndefined();
+
+  const codex = await post(app, url, { method: 'codex' });
+  expect([codex.statusCode, codex.json().error.code]).toEqual([501, 'image_edit_unavailable']);
+  expect((await post(app, `/api/items/${item.id}/photos/x/enhance`, { method: 'basic' })).statusCode).toBe(404);
+  await app.inject({ method: 'DELETE', url: `/api/items/${item.id}` });
+  expect(readdirSync(join(dataDir, 'uploads'))).toEqual([]);
+});
+
+it('upgrades a database from before photos and checks', async () => {
+  const dataDir = tempDir();
+  const id = '11111111-2222-4333-8444-555555555555';
+  const old = {
+    aiExcluded: {}, overrides: {},
+    item: {
+      id, batchId: 'b', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', status: 'done', originalName: 'alt.jpg',
+      imageUrl: `/media/${id}.jpg`, thumbUrl: `/media/${id}_thumb.jpg`, sources: [], manual: [],
+      identification: { name: 'Alt', category: '', condition: 'used', conditionNotes: { de: '', en: '' }, summary: { de: '', en: '' }, searchQueries: ['alt'], confidence: 0.9 },
+      valuation: { realisticPriceEur: 29, comparableCount: 3 },
+    },
+  };
+  mkdirSync(join(dataDir, 'uploads'));
+  writeFileSync(join(dataDir, 'uploads', `${id}.jpg`), await photo());
+  const store = new Store(dataDir);
+  store.insert([old as unknown as Parameters<Store['insert']>[0][0]]);
+  store.db.pragma('user_version = 0');
+  store.close();
+
+  const { app } = await start({ dataDir });
+  expect(await getItem(app, id)).toMatchObject({
+    photos: [{ id, originalName: 'alt.jpg', imageUrl: `/media/${id}.jpg` }], checkAnswers: {}, identification: { checks: [] },
+  });
+  expect((await app.inject(`/media/${id}.jpg`)).statusCode).toBe(200);
+  await post(app, `/api/items/${id}/retry`);
+  expect((await settled(app, id)).status).toBe('done');
+});
+
+it('keeps "provider default" as the model after a restart', async () => {
+  const dataDir = tempDir();
+  const first = await start({ dataDir });
+  await first.app.inject({ method: 'PUT', url: '/api/settings', payload: { ai: { identify: { provider: 'claude-cli', model: '' } } } });
+  await first.app.close();
+  const app = await buildApp(loadConfig({ GC_DATA_DIR: dataDir, GC_WEB_DIR: '/nonexistent' }), { sources: [] });
+  cleanup(() => app.close());
+  expect((await app.inject('/api/settings')).json<Settings>().ai.identify).toEqual({ provider: 'claude-cli', model: '' });
 });

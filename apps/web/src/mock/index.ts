@@ -1,14 +1,29 @@
 /** Dev only (VITE_MOCK=1): an in-memory stand-in for the server with one item per state. */
-import { DEFAULT_SETTINGS, type Comparable, type Item, type ItemEvent, type ItemPatch, type ProviderInfo, type Settings, type SourceInfo } from '@gc/shared';
+import {
+  DEFAULT_SETTINGS,
+  type Comparable,
+  type EnhanceRequest,
+  type Item,
+  type ItemEvent,
+  type ItemPatch,
+  type MergeRequest,
+  type ProcessBatchRequest,
+  type ProviderInfo,
+  type Settings,
+  type SourceInfo,
+  type SplitRequest,
+  type Valuation,
+} from '@gc/shared';
 import { transport, type EventStream } from '../api';
-import { sampleItems } from './samples';
+import { enhancedPicture, sampleItems } from './samples';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const fail = (status: number, code: string, message: string) => json({ error: { code, message } }, status);
 
 const providers: ProviderInfo[] = [
   { id: 'claude-cli', available: true, supportsVision: true, defaultModel: 'sonnet' },
-  { id: 'codex-cli', available: true, supportsVision: true },
+  { id: 'codex-cli', available: true, supportsVision: true, supportsImageEdit: true },
   { id: 'ollama', available: false, supportsVision: true, detail: 'Ollama is not reachable at http://localhost:11434' },
   { id: 'anthropic-api', available: false, supportsVision: true, detail: 'ANTHROPIC_API_KEY is not set' },
   { id: 'openai-compatible', available: false, supportsVision: true, detail: 'OPENAI_API_KEY is not set' },
@@ -20,20 +35,55 @@ const sources: SourceInfo[] = [
   { id: 'manual', enabled: true, configured: true },
 ];
 
+/** Rough imitation of the server's recomputation after answered checks. */
+function revalue(item: Item): Valuation | undefined {
+  const v = item.valuation;
+  const checks = item.identification?.checks ?? [];
+  if (!v || checks.length === 0) return v;
+  const answer = (id: string) => item.checkAnswers[id] ?? checks.find((c) => c.id === id)?.seenInPhotos;
+  const defective = checks.some((c) => c.ifNo === 'defective' && answer(c.id) === 'no');
+  const adjustments = checks.filter((c) => c.ifNo === 'discount' && answer(c.id) === 'no').map((c) => ({ checkId: c.id, pct: c.discountPct ?? 10 }));
+  const working = Math.max(1, v.minPriceEur - 1);
+  const basePriceEur = defective ? Math.max(1, Math.round(working * 0.3)) : working;
+  const realisticPriceEur = Math.max(1, Math.round(adjustments.reduce((p, a) => p * (1 - a.pct / 100), basePriceEur)));
+  return {
+    ...v,
+    basis: defective ? 'defective' : 'working',
+    basisEstimated: defective || undefined,
+    basePriceEur,
+    adjustments,
+    realisticPriceEur,
+    verdict: realisticPriceEur < 16 ? 'red' : realisticPriceEur > 24 ? 'green' : 'yellow',
+    untestedCheckIds: checks.filter((c) => c.ifNo === 'defective' && !answer(c.id)).map((c) => c.id),
+  };
+}
+
 export function installMock(): void {
   let items: Item[] = sampleItems();
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
   const language = new URLSearchParams(location.search).get('lang');
   if (language === 'en' || language === 'de') settings.language = language;
   const streams = new Set<EventStream>();
+  let counter = 0;
   const emit = (event: ItemEvent) => {
     for (const s of streams) s.onmessage?.(new MessageEvent('message', { data: JSON.stringify(event) }));
   };
   const store = (item: Item) => {
-    const next = { ...item, updatedAt: new Date().toISOString() };
+    const cover = item.photos[0]!;
+    const next = { ...item, imageUrl: cover.imageUrl, thumbUrl: cover.thumbUrl, originalName: cover.originalName, updatedAt: new Date().toISOString() };
     items = items.some((i) => i.id === next.id) ? items.map((i) => (i.id === next.id ? next : i)) : [next, ...items];
     emit({ type: 'item', item: next });
     return next;
+  };
+  const remove = (id: string) => {
+    items = items.filter((i) => i.id !== id);
+    emit({ type: 'deleted', id });
+  };
+  const queued = (item: Item) => store({ ...item, status: 'queued', error: undefined, valuation: undefined, listing: undefined });
+  const merge = (list: Item[]) => {
+    const [first, ...rest] = list;
+    for (const item of rest) remove(item.id);
+    return queued({ ...first!, photos: list.flatMap((i) => i.photos) });
   };
 
   transport.events = () => {
@@ -53,40 +103,109 @@ export function installMock(): void {
     }
     if (path === '/api/providers') return json(providers);
     if (path === '/api/sources') return json(sources);
+
+    const batch = path.match(/^\/api\/batches\/([^/]+)\/process$/)?.[1];
+    if (batch) {
+      const { grouping } = body as ProcessBatchRequest;
+      const waiting = items.filter((i) => i.batchId === decodeURIComponent(batch) && i.status === 'waiting');
+      if (grouping === 'together' && waiting.length) merge(waiting);
+      else if (grouping === 'auto' && waiting.length > 1) {
+        for (const item of waiting) store({ ...item, status: 'grouping' });
+        setTimeout(() => {
+          // Pretend the first two photos show the same thing.
+          const sorting = items.filter((i) => waiting.some((w) => w.id === i.id));
+          merge(sorting.slice(0, 2));
+          sorting.slice(2).forEach(queued);
+        }, 4000);
+      } else waiting.forEach(queued);
+      return json(items.filter((i) => i.batchId === decodeURIComponent(batch)));
+    }
+
     if (path === '/api/items' && method === 'POST') {
-      const files = (init!.body as FormData).getAll('images') as File[];
+      const form = init!.body as FormData;
+      const files = form.getAll('images') as File[];
+      const batchId = (form.get('batchId') as string | null) ?? 'mock';
       return json(
-        files.map((file, n) => {
+        files.map((file) => {
           const image = URL.createObjectURL(file);
           const now = new Date().toISOString();
-          return store({ id: `new-${Date.now()}-${n}`, batchId: 'mock', createdAt: now, updatedAt: now, status: 'queued', originalName: file.name, imageUrl: image, thumbUrl: image, sources: [], manual: [] });
+          const id = `new-${++counter}`;
+          return store({
+            id,
+            batchId,
+            createdAt: now,
+            updatedAt: now,
+            status: form.get('hold') ? 'waiting' : 'queued',
+            originalName: file.name,
+            imageUrl: image,
+            thumbUrl: image,
+            photos: [{ id: `${id}-1`, originalName: file.name, imageUrl: image, thumbUrl: image }],
+            checkAnswers: {},
+            sources: [],
+            manual: [],
+          });
         }),
       );
     }
     if (path === '/api/items') return json(items);
-    const [, id, action] = path.match(/^\/api\/items\/([^/]+)(\/retry)?$/) ?? [];
+    if (path === '/api/items/merge') {
+      const list = (body as MergeRequest).ids.map((id) => items.find((i) => i.id === id)).filter((i): i is Item => !!i);
+      return list.length < 2 ? fail(400, 'invalid', 'Pick at least two items') : json(merge(list));
+    }
+
+    const [, id, action, photoId] = path.match(/^\/api\/items\/([^/]+)(?:\/(retry|split|listing|photos\/([^/]+)\/enhance))?$/) ?? [];
     const item = items.find((i) => i.id === id);
-    if (!item) return json({ error: { code: 'not-found', message: 'Item not found' } }, 404);
+    if (!item) return fail(404, 'not-found', 'Item not found');
     if (method === 'DELETE') {
-      items = items.filter((i) => i !== item);
-      emit({ type: 'deleted', id: item.id });
+      remove(item.id);
       return new Response(null, { status: 204 });
     }
-    if (action) return json(store({ ...item, status: 'queued', error: undefined, valuation: undefined }));
+    if (action === 'retry') return json(queued(item));
+    if (action === 'split') {
+      const { photoIds } = body as SplitRequest;
+      const moved = item.photos.filter((p) => photoIds.includes(p.id));
+      const kept = item.photos.filter((p) => !photoIds.includes(p.id));
+      if (!kept.length) return fail(400, 'invalid', 'One photo must stay');
+      const other = queued({ ...item, id: `split-${++counter}`, photos: moved, identification: undefined, groupingNote: undefined });
+      return json([queued({ ...item, photos: kept, groupingNote: undefined }), other]);
+    }
+    if (action === 'listing') {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const ident = item.identification!;
+      return json(
+        store({
+          ...item,
+          listing: {
+            title: `${ident.brand ?? ''} ${ident.name} gebraucht`.trim(),
+            description: `Verkaufe ${ident.name} aus einem Nachlass.\n\nZustand: ${ident.conditionNotes.de}\n\nPrivatverkauf, keine Garantie oder Rücknahme.`,
+            priceEur: item.valuation?.realisticPriceEur ?? 10,
+            edited: false,
+            generatedBy: { provider: 'claude-cli', model: 'sonnet' },
+            createdAt: new Date().toISOString(),
+          },
+        }),
+      );
+    }
+    if (photoId) {
+      const { method: how } = body as EnhanceRequest;
+      return json(store({ ...item, photos: item.photos.map((p) => (p.id === photoId ? { ...p, enhancedUrl: enhancedPicture, enhancedBy: how } : p)) }));
+    }
     if (method === 'PATCH') {
       const patch = body as ItemPatch;
       const toggle = (c: Comparable): Comparable => {
         const override = patch.comparableOverrides?.find((o) => o.url === c.url);
         return override ? { ...c, relevant: override.relevant, excludedReason: override.relevant ? undefined : 'other' } : c;
       };
-      return json(
-        store({
-          ...item,
-          identification: item.identification && { ...item.identification, ...patch.identification },
-          manual: patch.manual ?? item.manual,
-          sources: item.sources.map((s) => ({ ...s, comparables: s.comparables.map(toggle) })),
-        }),
-      );
+      const next: Item = {
+        ...item,
+        identification: item.identification && { ...item.identification, ...patch.identification },
+        manual: patch.manual ?? item.manual,
+        checkAnswers: { ...item.checkAnswers, ...patch.checkAnswers },
+        listing: item.listing && patch.listing ? { ...item.listing, ...patch.listing, edited: true } : item.listing,
+        photos: patch.photoOrder ? patch.photoOrder.map((pid) => item.photos.find((p) => p.id === pid)!) : item.photos,
+        sources: item.sources.map((s) => ({ ...s, comparables: s.comparables.map(toggle) })),
+      };
+      return json(store(patch.checkAnswers ? { ...next, valuation: revalue(next) } : next));
     }
     return json(item);
   };

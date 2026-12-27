@@ -6,6 +6,7 @@ const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
   ['created_at', (i) => i.createdAt],
   ['status', (i) => i.status],
   ['file_name', (i) => i.originalName],
+  ['photo_count', (i) => i.photos.length],
   ['name', (i) => i.identification?.name],
   ['brand', (i) => i.identification?.brand],
   ['model', (i) => i.identification?.model],
@@ -24,6 +25,12 @@ const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
   ['offers', (i) => i.valuation?.offerCount],
   ['sale_chance', (i) => priced(i)?.saleChance],
   ['sale_chance_score', (i) => priced(i)?.saleChanceScore],
+  ['price_basis', (i) => priced(i) && `${i.valuation!.basis}${i.valuation!.basisEstimated ? ' (estimated)' : ''}`],
+  ['base_price_eur', (i) => priced(i)?.basePriceEur],
+  ['price_adjustments', (i) => priced(i)?.adjustments.map((a) => `${a.checkId}: ${a.pct} % off`).join('; ')],
+  ['untested_checks', (i) => i.valuation?.untestedCheckIds.join('; ')],
+  ['listing_title', (i) => i.listing?.title],
+  ['listing_price_eur', (i) => i.listing?.priceEur],
   ['error', (i) => i.error?.message],
 ];
 

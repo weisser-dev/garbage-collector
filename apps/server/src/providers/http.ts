@@ -1,20 +1,23 @@
-import { readFile } from 'node:fs/promises';
 import { AppError } from '../errors.js';
 import type { JsonRequest, Provider } from './types.js';
 import { parseJsonText, postJson, providerFailure } from './util.js';
 
-type Prepared = Pick<JsonRequest, 'system' | 'prompt' | 'schema' | 'task'>;
-
-async function imageBase64(req: JsonRequest): Promise<string | undefined> {
-  return req.imagePath ? (await readFile(req.imagePath)).toString('base64') : undefined;
-}
+type Prepared = Pick<JsonRequest, 'system' | 'prompt' | 'schema' | 'task' | 'images'>;
 
 // --- Anthropic Messages API -------------------------------------------------------------------------------
 
 export const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-6';
 export const ANTHROPIC_VERSION = '2026-10-21';
 
-export function anthropicBody(req: Prepared, model: string, image?: string) {
+/** Content blocks: with several images, each one follows its number so that the answer can refer to it. */
+export function anthropicImages(images: Buffer[] = []) {
+  return images.flatMap((image, i) => [
+    ...(images.length > 1 ? [{ type: 'text', text: `Photo ${i + 1}:` }] : []),
+    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image.toString('base64') } },
+  ]);
+}
+
+export function anthropicBody(req: Prepared, model: string) {
   return {
     model,
     // Thinking counts towards this limit, so it is far above the size of the answer.
@@ -24,7 +27,7 @@ export function anthropicBody(req: Prepared, model: string, image?: string) {
       {
         role: 'user',
         content: [
-          ...(image ? [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image } }] : []),
+          ...anthropicImages(req.images),
           { type: 'text', text: req.prompt },
         ],
       },
@@ -35,7 +38,7 @@ export function anthropicBody(req: Prepared, model: string, image?: string) {
 
 export function parseAnthropic(raw: unknown): unknown {
   const res = raw as { stop_reason?: string; content?: { type: string; text?: string }[] };
-  if (res.stop_reason === 'refusal') throw new AppError('provider_refused', 'The model declined to describe this photo', 502);
+  if (res.stop_reason === 'refusal') throw new AppError('provider_refused', 'The model declined to answer', 502);
   if (res.stop_reason === 'max_tokens') {
     throw new AppError('provider_invalid_output', 'The answer was cut off at the token limit', 502);
   }
@@ -57,7 +60,7 @@ export function anthropicApi(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch): P
           name: 'Anthropic API',
           url: 'https://api.anthropic.com/v1/messages',
           headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': ANTHROPIC_VERSION },
-          body: anthropicBody(req, req.model || ANTHROPIC_DEFAULT_MODEL, await imageBase64(req)),
+          body: anthropicBody(req, req.model || ANTHROPIC_DEFAULT_MODEL),
           timeoutMs: req.timeoutMs,
           signal: req.signal,
           fetch: fetchImpl,
@@ -69,7 +72,8 @@ export function anthropicApi(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch): P
 
 // --- OpenAI-compatible chat completions ---------------------------------------------------------------------
 
-export function openaiBody(req: Prepared, model: string, image?: string) {
+export function openaiBody(req: Prepared, model: string) {
+  const images = req.images ?? [];
   return {
     model,
     messages: [
@@ -78,7 +82,10 @@ export function openaiBody(req: Prepared, model: string, image?: string) {
         role: 'user',
         content: [
           { type: 'text', text: req.prompt },
-          ...(image ? [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${image}` } }] : []),
+          ...images.flatMap((image, i) => [
+            ...(images.length > 1 ? [{ type: 'text', text: `Photo ${i + 1}:` }] : []),
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${image.toString('base64')}` } },
+          ]),
         ],
       },
     ],
@@ -88,7 +95,7 @@ export function openaiBody(req: Prepared, model: string, image?: string) {
 
 export function parseOpenai(raw: unknown): unknown {
   const choice = (raw as { choices?: { message?: { content?: string; refusal?: string } }[] }).choices?.[0];
-  if (choice?.message?.refusal) throw new AppError('provider_refused', 'The model declined to describe this photo', 502);
+  if (choice?.message?.refusal) throw new AppError('provider_refused', 'The model declined to answer', 502);
   return parseJsonText(choice?.message?.content);
 }
 
@@ -132,7 +139,7 @@ export function openaiCompatible(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch
           name: 'OpenAI-compatible API',
           url: `${base.replace(/\/+$/, '')}/chat/completions`,
           headers: key ? { authorization: `Bearer ${key}` } : {},
-          body: openaiBody(req, model, await imageBase64(req)),
+          body: openaiBody(req, model),
           timeoutMs: req.timeoutMs,
           signal: req.signal,
           fetch: fetchImpl,
@@ -146,7 +153,7 @@ export function openaiCompatible(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch
 
 export const OLLAMA_DEFAULT_MODEL = 'qwen2.5vl:7b';
 
-export function ollamaBody(req: Prepared, model: string, image?: string) {
+export function ollamaBody(req: Prepared, model: string) {
   return {
     model,
     stream: false,
@@ -154,7 +161,7 @@ export function ollamaBody(req: Prepared, model: string, image?: string) {
     options: { temperature: 0 },
     messages: [
       { role: 'system', content: req.system },
-      { role: 'user', content: req.prompt, ...(image && { images: [image] }) },
+      { role: 'user', content: req.prompt, ...(req.images?.length && { images: req.images.map((i) => i.toString('base64')) }) },
     ],
   };
 }
@@ -187,7 +194,7 @@ export function ollama(fetchImpl: typeof fetch): Provider {
         await postJson({
           name: 'Ollama',
           url: `${req.settings.ai.ollamaUrl.replace(/\/+$/, '')}/api/chat`,
-          body: ollamaBody(req, req.model || OLLAMA_DEFAULT_MODEL, await imageBase64(req)),
+          body: ollamaBody(req, req.model || OLLAMA_DEFAULT_MODEL),
           timeoutMs: req.timeoutMs,
           signal: req.signal,
           fetch: fetchImpl,

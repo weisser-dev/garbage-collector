@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["groups"],
+  "properties": {
+    "groups": {
+      "type": "array",
+      "description": "One entry per object. Every photo number appears in exactly one group.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["photos", "certain"],
+        "properties": {
+          "photos": {
+            "type": "array",
+            "items": { "type": "integer" },
+            "description": "Numbers of the photos that show this one object."
+          },
+          "certain": {
+            "type": "boolean",
+            "description": "true only if something visible proves that all photos of the group show the same object. true for a single photo."
+          }
+        }
+      }
+    }
+  }
+}
