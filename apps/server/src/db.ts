@@ -13,8 +13,16 @@ export interface ItemRecord {
   aiExcluded: Record<string, ExcludedReason>;
   /** Decisions made by the user, by url. They win over every filter. */
   overrides: Record<string, boolean>;
+  /** The same two for item.pieceSources, where an offer is judged as ONE piece of the set. */
+  pieceExcluded?: Record<string, ExcludedReason>;
+  pieceOverrides?: Record<string, boolean>;
   /** Where the photos of an item with a focus came from. item.focus is derived from it. */
   finds?: Find[];
+  /**
+   * Second look at an object the finder could not recognise. first/again: it is due before the item is identified, for
+   * the first time or because the user asked with a retry. Afterwards how the label was obtained.
+   */
+  look?: 'first' | 'again' | 'readable' | 'completed';
   /**
    * What an item with status "grouping" is waiting for, so that a restart can continue. sort: its batch is being
    * sorted. find: its photo is being searched for several objects; if there is only one, the item goes to `then`.
@@ -118,10 +126,12 @@ export class Store {
     return rows.map((r) => JSON.parse(r.record) as ItemRecord);
   }
 
-  /** The item that owns a photo. */
-  findByPhoto(photoId: string): Item | undefined {
-    const rows = this.db.prepare('SELECT record FROM items WHERE instr(record, ?) > 0').all(photoId) as Row[];
-    return rows.map((r) => (JSON.parse(r.record) as ItemRecord).item).find((i) => i.photos.some((p) => p.id === photoId));
+  /** The item that owns a photo or a generated sales picture. */
+  findByImage(imageId: string): Item | undefined {
+    const rows = this.db.prepare('SELECT record FROM items WHERE instr(record, ?) > 0').all(imageId) as Row[];
+    return rows.map((r) => (JSON.parse(r.record) as ItemRecord).item).find(
+      (i) => i.photos.some((p) => p.id === imageId) || i.salesImages?.some((s) => s.id === imageId),
+    );
   }
 
   save(record: ItemRecord): void {

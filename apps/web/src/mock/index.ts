@@ -1,6 +1,7 @@
 /** Dev only (VITE_MOCK=1): an in-memory stand-in for the server with one item per state. */
 import {
   DEFAULT_SETTINGS,
+  type CategoryId,
   type Comparable,
   type EnhanceRequest,
   type Item,
@@ -15,7 +16,7 @@ import {
   type Valuation,
 } from '@gc/shared';
 import { transport, type EventStream } from '../api';
-import { enhancedPicture, objectItems, sampleItems, sampleOverview } from './samples';
+import { compareSet, enhancedPicture, manyItems, objectItems, sampleItems, sampleOverview, setItems } from './samples';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -59,7 +60,9 @@ function revalue(item: Item): Valuation | undefined {
 }
 
 export function installMock(): void {
-  let items: Item[] = [...objectItems(sampleOverview), ...sampleItems()];
+  let items: Item[] = [...objectItems(sampleOverview), ...setItems(), ...sampleItems()];
+  const many = Number(new URLSearchParams(location.search).get('many'));
+  if (many > 0) items = [...items, ...manyItems(Math.min(many, 2000))];
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
   const language = new URLSearchParams(location.search).get('lang');
   if (language === 'en' || language === 'de') settings.language = language;
@@ -125,6 +128,14 @@ export function installMock(): void {
     }
     if (path === '/api/providers') return json(providers);
     if (path === '/api/sources') return json(sources);
+    if (path === '/api/categories/assign' && method === 'POST') {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      const open = items.filter((i) => i.identification && !i.identification.categoryId);
+      // The server asks a model; a word is enough here.
+      const guess = (kind: string): CategoryId => (/gamepad|radio/i.test(kind) ? 'electronics' : /roman|buch/i.test(kind) ? 'books' : 'other');
+      for (const item of open) store({ ...item, identification: { ...item.identification!, categoryId: guess(item.identification!.category) } });
+      return json({ assigned: open.length });
+    }
 
     const batch = path.match(/^\/api\/batches\/([^/]+)\/process$/)?.[1];
     if (batch) {
@@ -176,9 +187,19 @@ export function installMock(): void {
       return list.length < 2 ? fail(400, 'invalid', 'Pick at least two items') : json(merge(list));
     }
 
-    const [, id, action, photoId] = path.match(/^\/api\/items\/([^/]+)(?:\/(retry|split|objects|listing|photos\/([^/]+)\/enhance))?$/) ?? [];
+    const [, id, action, imageId, photoId] = path.match(/^\/api\/items\/([^/]+)(?:\/(retry|split|objects|listing|sales-image(?:\/([^/]+))?|photos\/([^/]+)\/enhance))?$/) ?? [];
     const item = items.find((i) => i.id === id);
     if (!item) return fail(404, 'not-found', 'Item not found');
+    if (action?.startsWith('sales-image')) {
+      if (method === 'DELETE') return json(store({ ...item, salesImages: item.salesImages?.filter((s) => s.id !== imageId) }));
+      if ((item.salesImages?.length ?? 0) >= 6) return fail(409, 'sales_image_limit', 'At most 6 generated pictures per item. Delete one first.');
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      // The item may have changed while the picture was drawn.
+      const current = items.find((i) => i.id === item.id);
+      if (!current) return fail(404, 'not-found', 'Item not found');
+      const image = { id: `sales-${++counter}`, imageUrl: enhancedPicture, thumbUrl: enhancedPicture, generatedBy: { provider: 'codex-cli' as const }, createdAt: new Date().toISOString() };
+      return json(store({ ...current, salesImages: [...(current.salesImages ?? []), image] }));
+    }
     if (method === 'DELETE') {
       remove(item.id);
       return new Response(null, { status: 204 });
@@ -233,8 +254,13 @@ export function installMock(): void {
         listing: item.listing && patch.listing ? { ...item.listing, ...patch.listing, edited: true } : item.listing,
         photos: patch.photoOrder ? patch.photoOrder.map((pid) => item.photos.find((p) => p.id === pid)!) : item.photos,
         sources: item.sources.map((s) => ({ ...s, comparables: s.comparables.map(toggle) })),
+        pieceSources: item.pieceSources?.map((s) => ({ ...s, comparables: s.comparables.map(toggle) })),
       };
-      return json(store(patch.checkAnswers ? { ...next, valuation: revalue(next) } : next));
+      const valuation = patch.checkAnswers ? revalue(next) : next.valuation;
+      const ident = next.identification;
+      const setComparison =
+        valuation && ident?.kind === 'set' && next.pieceSources ? compareSet(valuation.realisticPriceEur, ident.pieces ?? 1, next.pieceSources) : undefined;
+      return json(store({ ...next, valuation: valuation && { ...valuation, setComparison } }));
     }
     return json(item);
   };

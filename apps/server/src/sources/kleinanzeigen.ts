@@ -11,14 +11,15 @@ import type { PriceSource } from './types.js';
  *
  * This conflicts with the site's terms of use; whoever runs the app decides whether to enable it (see README).
  * Limits that are built in on purpose:
- *  - no login, only the first public result page, one request per item (a second one only when the first is empty)
+ *  - no login, only the first public result page, one request per lookup (a second one only
+ *    when the first is empty); an item needs one lookup, a set two when its pieces are priced as well
  *  - one request at a time for the whole server, with a minimum delay in between, and a cache per query
  *  - it says what it is in the User-Agent and does not work around blocks: after a 403, 429 or captcha page it
  *    stops for 30 minutes
  *  - it keeps title, price, date and link, and nothing about the seller
  */
 const ORIGIN = 'https://www.kleinanzeigen.de';
-export const USER_AGENT = 'garbage-collector/0.1 (self-hosted appraisal app; one search per item)';
+export const USER_AGENT = 'garbage-collector/0.1 (self-hosted appraisal app; one or two searches per item)';
 export const BLOCK_PAUSE_MS = 30 * 60_000;
 const TIMEOUT_MS = 15_000;
 const STATE_KEY = 'kleinanzeigen.state';

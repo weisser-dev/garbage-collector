@@ -7,7 +7,7 @@ import { useItems } from './items/useItems';
 import type { UploadQueue } from './queue/queue';
 import { CameraIcon, ListIcon, SlidersIcon } from './components/Icons';
 import { Capture } from './screens/Capture';
-import { Results, type ListView } from './screens/Results';
+import { PAGE, Results, type ListView } from './screens/Results';
 import { Detail } from './screens/Detail';
 import { SettingsScreen } from './screens/Settings';
 
@@ -18,7 +18,7 @@ export function App({ queue, connect }: { queue: UploadQueue; connect: (listener
   const state = useItems();
   const [language, setLanguage] = useState<Language>(initialLanguage);
   const [settings, setSettings] = useState<Settings>();
-  const [view, setView] = useState<ListView>({ filter: 'all', sort: 'newest', minPrice: '' });
+  const [view, setView] = useState<ListView>({ filter: 'all', setsOnly: false, category: 'all', limit: PAGE, sort: 'newest', minPrice: '' });
 
   const adopt = useCallback((settings: Settings) => {
     setSettings(settings);

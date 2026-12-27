@@ -1,4 +1,5 @@
-import type { ObjectFocus } from '@gc/shared';
+import type { Identification, ObjectFocus } from '@gc/shared';
+import { setPieces } from './lots.js';
 
 export type Box = NonNullable<ObjectFocus['box']>;
 
@@ -89,6 +90,38 @@ export function normaliseObjects(raw: RawFoundObjects): FoundObjects {
   return { objects, truncated: raw.truncated };
 }
 
+/** Answer of the second-look skill about an object the finder could not recognise. */
+export interface SecondLook {
+  /** completed: covered letters were filled in, because only one known work fits. */
+  outcome: 'readable' | 'completed' | 'unreadable' | 'not_for_sale';
+  /** Empty when the first label is to stay. */
+  label: string;
+}
+
+const letters = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu, '').replace(/ß/g, 'ss').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+/** Fewer legible letters than this cannot single out one work. */
+const MIN_FRAGMENT_LETTERS = 6;
+
+/**
+ * The prompt asks for the visible letters first and allows a completed title only if they all fit. The answer is held
+ * to that: a title that does not contain what was read is a guess, and its label is not used. Where the lettering is
+ * covered, half a letter is easily taken for another one ("TRUTZBI" for "TRUTZBERG"), so one letter at either end of a
+ * longer fragment may be wrong.
+ */
+export function normaliseLook(raw: SecondLook & { fragments: string[] }): SecondLook {
+  const label = clip(raw.label.replace(/\\(["'\\])/g, '$1'), 200); // some answers contain escaped quotes
+  // Word by word, without initials: "E. Marlitt" on the spine is "Eugenie Marlitt" in the label.
+  const seen = raw.fragments.flatMap((f) => f.split(/\s+/)).map(letters).filter((w) => w.length > 1);
+  const text = letters(label);
+  const fits = seen.every(
+    (w) => text.includes(w) || (w.length > 4 && (text.includes(w.slice(0, -1)) || text.includes(w.slice(1)))),
+  );
+  const guessed = raw.outcome === 'completed' && (!fits || seen.join('').length < MIN_FRAGMENT_LETTERS);
+  const named = raw.outcome === 'readable' || raw.outcome === 'completed';
+  if (guessed) return { outcome: 'unreadable', label: '' };
+  return { outcome: named && !label ? 'unreadable' : raw.outcome, label };
+}
+
 /** One object an item consists of, as stored with the item. Usually there is one; merging siblings adds more. */
 export interface Find {
   focus: ObjectFocus;
@@ -134,10 +167,12 @@ export interface FocusHint {
   focus: ObjectFocus;
   /** Numbers (from 1) of the attached photos that show other things as well. */
   overviews: number[];
+  /** The label comes from a second look at an enlarged cut-out. completed: part of the title was not visible. */
+  look?: 'readable' | 'completed';
 }
 
 /** The label came out of a photo, so it is passed on as quoted data. */
-export function focusInstruction({ focus, overviews }: FocusHint, photos: number): string {
+export function focusInstruction({ focus, overviews, look }: FocusHint, photos: number): string {
   const lines = [
     'Appraise only ONE object (or lot). It was found in an overview photo together with other things:',
     JSON.stringify({ label: focus.label, position: focus.position.en, positionDe: focus.position.de, pieces: focus.pieces }),
@@ -151,6 +186,30 @@ export function focusInstruction({ focus, overviews }: FocusHint, photos: number
   } else {
     lines.push('The photos show the object itself; at the edges, parts of its neighbours can be visible.');
   }
+  if (look) {
+    lines.push(
+      `The label was confirmed by a second look at an enlarged picture${look === 'completed' ? '; a covered part of the title was filled in, because only one known work fits' : ''}. Keep it, also where you cannot read it yourself, unless the photos clearly contradict it.`,
+    );
+  }
   lines.push('Everything else in the photos is out of scope: do not name, describe or count it, and do not mention it in the summary.');
   return lines.join('\n');
+}
+
+/** Which object a sales picture has to show, and what the attached photos are. Names and labels are quoted data. */
+export function salesPictureTask(identification: Identification, photos: number, hint?: FocusHint): string {
+  const { name, summary, conditionNotes } = identification;
+  const object = {
+    name,
+    description: summary.de,
+    condition: conditionNotes.de,
+    pieces: setPieces(identification) ?? 1,
+    ...(hint && { label: hint.focus.label, positionInOverview: hint.focus.position.en }),
+  };
+  const overviews = hint?.overviews ?? [];
+  const roles = Array.from({ length: photos }, (_, i) => {
+    const overview = overviews.includes(i + 1);
+    if (overview && photos === overviews.length) return `Photo ${i + 1}: overview with other things. Find the object by its label and position.`;
+    return `Photo ${i + 1}: ${overview ? 'overview with other things, only for context' : hint ? 'the object, cut out of the overview or photographed alone' : 'the object'}`;
+  });
+  return `${JSON.stringify(object, null, 1)}\n\n${roles.join('\n')}`;
 }

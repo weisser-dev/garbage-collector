@@ -1,4 +1,4 @@
-import type { Item, Verdict } from '@gc/shared';
+import { CATEGORIES, type CategoryId, type Item, type Language, type Verdict } from '@gc/shared';
 
 export function formatPrice(value: number, locale: string): string {
   const whole = Number.isInteger(value);
@@ -28,7 +28,51 @@ export function priceOf(item: Item): number | undefined {
 
 export const isBusy = (item: Item) => item.status !== 'done' && item.status !== 'error' && item.status !== 'waiting';
 
-export type SortKey = 'newest' | 'price-desc' | 'price-asc';
+/** 'category' groups by the fixed categories, most expensive first inside each. */
+export type SortKey = 'newest' | 'price-desc' | 'price-asc' | 'category';
+
+/** 'none': no category, because the item is older than the categories or not identified. */
+export type CategoryKey = CategoryId | 'none';
+
+export const categoryOf = (item: Item): CategoryKey => item.identification?.categoryId ?? 'none';
+
+export const categoryLabel = (id: CategoryId, language: Language) => CATEGORIES.find((c) => c.id === id)?.[language] ?? id;
+
+/** "Bücher · Roman": the fixed category and the free-text kind, without saying the same twice. */
+export function kindLine(item: Item, language: Language): string {
+  const id = item.identification;
+  if (!id) return '';
+  const fixed = id.categoryId ? categoryLabel(id.categoryId, language) : '';
+  const free = id.category?.trim() ?? '';
+  return [fixed, free.toLowerCase() === fixed.toLowerCase() ? '' : free].filter(Boolean).join(' · ');
+}
+
+export interface CategoryGroup {
+  key: CategoryKey;
+  items: Item[];
+  /** Realistic prices of the green and yellow items together. */
+  sum: number;
+}
+
+/** The categories that occur, in display order, "none" last. The order inside a group stays. */
+export function groupByCategory(items: Item[]): CategoryGroup[] {
+  const groups = new Map<CategoryKey, Item[]>();
+  for (const item of items) {
+    const key = categoryOf(item);
+    const members = groups.get(key);
+    if (members) members.push(item);
+    else groups.set(key, [item]);
+  }
+  const order: CategoryKey[] = [...CATEGORIES.map((c) => c.id), 'none'];
+  // An id this version does not know still has to show up.
+  for (const key of groups.keys()) if (!order.includes(key)) order.push(key);
+  return order.flatMap((key) => {
+    const members = groups.get(key);
+    if (!members) return [];
+    const sum = members.reduce((total, item) => total + (['green', 'yellow'].includes(verdictOf(item)) ? (priceOf(item) ?? 0) : 0), 0);
+    return [{ key, items: members, sum }];
+  });
+}
 
 export function selectItems(items: Item[], filter: Verdict | 'all', minPrice: number | undefined, sort: SortKey): Item[] {
   const list = items.filter((item) => {
@@ -38,6 +82,7 @@ export function selectItems(items: Item[], filter: Verdict | 'all', minPrice: nu
   });
   const newest = (a: Item, b: Item) => b.createdAt.localeCompare(a.createdAt);
   if (sort === 'newest') return list.sort(newest);
+  // Grouping by category keeps this order inside each group.
   const direction = sort === 'price-asc' ? 1 : -1;
   return list.sort((a, b) => {
     const pa = priceOf(a);
@@ -49,6 +94,14 @@ export function selectItems(items: Item[], filter: Verdict | 'all', minPrice: nu
 }
 
 export const needsCloseup = (item: Item) => item.status === 'error' && item.error?.code === 'needs_closeup';
+
+export const isSet = (item: Item) => item.identification?.kind === 'set';
+
+/** Number of pieces of a set, when known. */
+export function piecesOf(item: Item): number | undefined {
+  const n = item.identification?.pieces ?? item.focus?.pieces;
+  return n !== undefined && n > 1 ? n : undefined;
+}
 
 /** Items cut out of the same overview photo. */
 export interface PhotoGroup {

@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["fragments", "outcome", "label"],
+  "properties": {
+    "fragments": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Author and title lettering really visible on this object, piece by piece, nothing added."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["readable", "completed", "unreadable", "not_for_sale"],
+      "description": "completed: covered or illegible letters were filled in because exactly one known work fits."
+    },
+    "label": { "type": "string", "description": "German label, \"Buch: Author, Title\" for books." }
+  }
+}

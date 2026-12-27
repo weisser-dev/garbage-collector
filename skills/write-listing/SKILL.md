@@ -27,6 +27,9 @@ them. They are also everything you know. An ad that promises more than that caus
 - `oneOfSeveralInPhoto`, if present: one of the ad's photos also shows other things. Offer only the item described by
   the facts (`pieces` is the number of pieces in the lot), describe nothing else, and add one short line that the other
   things in the photo are not part of the offer.
+- `setOfPieces`, if present: the offer is a set of that many pieces for one price. The title says so ("6er-Set", "6 Zinnbecher",
+  "Kaffeeservice 21-teilig", "Band 1-6") and the first sentence names the number. Write that the set is sold together.
+  Do not offer single pieces and give no price per piece. Without it, do not call the item a set.
 - No invented story, no pressure ("nur heute"), no superlatives, no emojis.
 - No price in the text, no names, addresses or phone numbers, no shipping promise, no legal clauses.
 

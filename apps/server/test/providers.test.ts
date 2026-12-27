@@ -1,6 +1,6 @@
 import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DEFAULT_SETTINGS, type Settings } from '@gc/shared';
+import { CATEGORIES, DEFAULT_SETTINGS, type Settings } from '@gc/shared';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { claudeArgs, claudeInput, parseClaudeOutput } from '../src/providers/claude-cli.js';
@@ -18,9 +18,9 @@ const skills = loadSkills(loadConfig({}).skillsDir);
 const skill = skills.appraise;
 const image = Buffer.from('ABC'); // QUJD
 const valid = {
-  name: ' Bosch  PSB 500 ', brand: 'Bosch', model: null, category: 'Elektrowerkzeug', condition: 'used',
+  name: ' Bosch  PSB 500 ', brand: 'Bosch', model: null, category: 'Elektrowerkzeug', categoryId: 'tools-garden', condition: 'used',
   conditionNotes: { de: 'a', en: 'b' }, summary: { de: 'c', en: 'd' }, searchQueries: ['bosch psb 500', 'bosch psb 500', 'x', 'y', 'z'],
-  confidence: 0.9, checks: [],
+  confidence: 0.9, checks: [], kind: 'single', pieces: 1, pieceSearchQueries: [],
 };
 const req = { task: 'identify' as const, system: 'SYS', prompt: 'PROMPT', schema: { type: 'object' } };
 const signal = new AbortController().signal;
@@ -31,9 +31,29 @@ describe('skill output validation', () => {
   });
   it('normalises a valid answer', () => {
     expect(skill.parse(valid)).toEqual({
-      name: 'Bosch PSB 500', brand: 'Bosch', category: 'Elektrowerkzeug', condition: 'used',
+      name: 'Bosch PSB 500', brand: 'Bosch', category: 'Elektrowerkzeug', categoryId: 'tools-garden', condition: 'used',
       conditionNotes: { de: 'a', en: 'b' }, summary: { de: 'c', en: 'd' }, searchQueries: ['bosch psb 500', 'x', 'y'], confidence: 0.9, checks: [],
+      kind: 'single', pieces: 1,
     });
+  });
+  it('has the same categories in both schemas as the contract, and does not fail on an invented one', () => {
+    const ids = CATEGORIES.map((c) => c.id);
+    const properties = (schema: object) => (schema as { properties: Record<string, { enum?: string[]; items?: { properties: Record<string, { enum: string[] }> } }> }).properties;
+    expect(properties(skill.schema).categoryId!.enum).toEqual(ids);
+    expect(properties(skills.categories.schema).items!.items!.properties.categoryId!.enum).toEqual(ids);
+    expect(skill.parse({ ...valid, categoryId: 'Dekoration' }).categoryId).toBe('other');
+    expect(skill.parse({ ...valid, categoryId: undefined }).categoryId).toBe('other');
+    expect(() => skills.categories.parse({ items: [{ id: 0, categoryId: 'x' }] })).toThrow(/schema/);
+  });
+  it('keeps the parts of a set consistent', () => {
+    const kind = (extra: object) => {
+      const { kind: k, pieces, pieceSearchQueries } = skill.parse({ ...valid, ...extra });
+      return [k, pieces, pieceSearchQueries];
+    };
+    expect(kind({ kind: 'set', pieces: 6, pieceSearchQueries: [' a ', 'a', 'b', 'c'] })).toEqual(['set', 6, ['a', 'b']]);
+    expect(kind({ kind: 'set', pieces: 21 })).toEqual(['set', 21, []]);
+    expect(kind({ kind: 'set', pieces: 1, pieceSearchQueries: ['a'] })).toEqual(['single', 1, undefined]);
+    expect(kind({ kind: 'single', pieces: 6, pieceSearchQueries: ['a'] })).toEqual(['single', 1, undefined]);
   });
   it('repairs confidence and missing queries', () => {
     expect(skill.parse({ ...valid, confidence: 85, searchQueries: [' '] })).toMatchObject({ confidence: 0.85, searchQueries: ['Bosch PSB 500'] });
@@ -250,8 +270,17 @@ describe('relevance check', () => {
     const sent = JSON.parse(bodies[0]!.messages[1]!.content);
     expect(sent.listings).toHaveLength(2);
     expect(sent.item).not.toHaveProperty('pieces');
-    await providers.judgeRelevance(skill.parse(valid), list, settings, signal, 6);
-    expect(JSON.parse(bodies.pop()!.messages[1]!.content).item.pieces).toBe(6);
+    expect(bodies[0]!.messages[0]!.content).not.toContain('The quantity decides here');
+
+    // A set and one piece of it are asked about with opposite instructions.
+    await providers.judgeRelevance(skill.parse(valid), list, settings, signal, { offer: 'set', pieces: 6 });
+    const set = bodies.pop()!.messages;
+    expect(JSON.parse(set[1]!.content).item.pieces).toBe(6);
+    expect(set[0]!.content).toContain('The item is a SET');
+    await providers.judgeRelevance(skill.parse(valid), list, settings, signal, { offer: 'piece', ofSetOf: 6, query: 'becher' });
+    const piece = bodies.pop()!.messages;
+    expect(JSON.parse(piece[1]!.content).item).toMatchObject({ ownedPieces: 6, onePiece: 'becher' });
+    expect(piece[0]!.content).toContain('exactly one such piece');
     settings.ai.relevance = { provider: 'mock' };
     expect(await providers.judgeRelevance(skill.parse(valid), list, settings, signal)).toEqual({});
     expect(bodies).toHaveLength(1);

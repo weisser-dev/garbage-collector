@@ -6,12 +6,16 @@
     "brand",
     "model",
     "category",
+    "categoryId",
     "condition",
     "conditionNotes",
     "summary",
     "searchQueries",
     "confidence",
-    "checks"
+    "checks",
+    "kind",
+    "pieces",
+    "pieceSearchQueries"
   ],
   "properties": {
     "name": {
@@ -23,7 +27,12 @@
       "type": ["string", "null"],
       "description": "Model or type designation, only if readable or unmistakable; otherwise null."
     },
-    "category": { "type": "string", "description": "Short German category, e.g. \"Elektrowerkzeug\"." },
+    "category": { "type": "string", "description": "Kind of thing in one or two German words, e.g. \"Elektrowerkzeug\"." },
+    "categoryId": {
+      "type": "string",
+      "enum": ["books", "media", "electronics", "photo-optics", "appliances", "kitchenware", "porcelain-ceramics", "glass-crystal", "cutlery-silver", "metalware", "clocks-watches", "jewelry", "art-pictures", "decoration", "furniture", "lamps", "textiles-clothing", "toys", "musical-instruments", "tools-garden", "sports-leisure", "collectibles", "other"],
+      "description": "The one fixed category that fits best; \"other\" only when none does."
+    },
     "condition": { "type": "string", "enum": ["new", "good", "used", "defective", "unknown"] },
     "conditionNotes": {
       "type": "object",
@@ -85,6 +94,17 @@
           }
         }
       }
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["single", "set"],
+      "description": "set: several pieces that sellers normally offer as one lot. single: everything else."
+    },
+    "pieces": { "type": "integer", "description": "Number of pieces of a set as far as the photos show; 1 for single." },
+    "pieceSearchQueries": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Only for a set of about equal pieces that also sell one by one: 1 or 2 German queries that find ONE piece. Otherwise empty."
     }
   }
 }

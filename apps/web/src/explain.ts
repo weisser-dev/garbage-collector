@@ -1,7 +1,7 @@
 /** Turns the newer contract fields (checks, valuation basis, escalation, listing) into what the UI shows. */
-import type { CheckAnswer, ConditionCheck, Item, Language, Listing, ProviderId, Settings } from '@gc/shared';
+import type { CheckAnswer, ConditionCheck, Item, Language, Listing, ProviderId, SetComparison, Settings } from '@gc/shared';
 import type { Messages } from './i18n';
-import { formatPercent, formatPrice, verdictOf } from './format';
+import { formatNumber, formatPercent, formatPrice, isSet, verdictOf } from './format';
 
 export const providerNames: Record<ProviderId, string> = {
   'claude-cli': 'Claude (CLI)',
@@ -50,6 +50,42 @@ export function explainValuation(item: Item, t: Messages, locale: string, langua
     lines.push(t.check.untested(v.untestedCheckIds.map((id) => questionOf(item, id, language))));
   }
   return lines;
+}
+
+/** The comparison, once the item is done. */
+export const comparisonOf = (item: Item) => (item.status === 'done' && isSet(item) ? item.valuation?.setComparison : undefined);
+
+/** "6 × 5 €" with its total, or undefined when no single-piece price was found. */
+function piecesMath(c: SetComparison, locale: string): { each: string; total: string } | undefined {
+  if (c.piecePriceEur === undefined || c.piecesTotalEur === undefined) return undefined;
+  return { each: `${formatNumber(c.pieces, locale)} × ${formatPrice(c.piecePriceEur, locale)}`, total: formatPrice(c.piecesTotalEur, locale) };
+}
+
+/** The one line on the result card; only when one way clearly brings more. */
+export function setCardLine(item: Item, t: Messages, locale: string): string | undefined {
+  const c = comparisonOf(item);
+  if (!c || (c.better !== 'set' && c.better !== 'pieces')) return undefined;
+  const math = piecesMath(c, locale);
+  if (!math) return undefined;
+  const set = formatPrice(c.setPriceEur, locale);
+  return c.better === 'pieces' ? t.set.cardPieces(math.each, math.total, set) : t.set.cardSet(set, math.each, math.total);
+}
+
+/** The conclusion in one plain sentence. */
+export function setConclusion(c: SetComparison, t: Messages, locale: string): string {
+  const math = piecesMath(c, locale);
+  if (!math) return t.set.unknownPieces;
+  const set = formatPrice(c.setPriceEur, locale);
+  switch (c.better) {
+    case 'set':
+      return t.set.betterSet(set, math.total);
+    case 'pieces':
+      return t.set.betterPieces(math.each, math.total, set);
+    case 'similar':
+      return t.set.similar(set, math.total);
+    default:
+      return t.set.unknownSet;
+  }
 }
 
 /** Which model made the call, including the second opinion. */

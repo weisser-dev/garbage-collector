@@ -1,5 +1,6 @@
 import type {
-  CheckAnswer, Comparable, ConditionCheck, ManualEntry, SaleChance, Settings, SourceResult, Valuation, Verdict,
+  CheckAnswer, Comparable, ConditionCheck, ManualEntry, SaleChance, SetComparison, Settings, SourceResult, Valuation,
+  Verdict,
 } from '@gc/shared';
 import type { ExcludedReason } from './db.js';
 
@@ -15,6 +16,14 @@ export interface ValuationInput {
   checks?: ConditionCheck[];
   /** The user's answers, by check id. */
   checkAnswers?: Record<string, CheckAnswer>;
+  /** Only for a set of at least two pieces whose single pieces were looked up. */
+  set?: {
+    pieces: number;
+    pieceSources: SourceResult[];
+    /** Like aiExcluded and overrides, but judged against ONE piece. The same offer can be in both searches. */
+    aiExcluded: Record<string, ExcludedReason>;
+    overrides: Record<string, boolean>;
+  };
   settings: Pick<
     Settings,
     | 'thresholdEur'
@@ -32,6 +41,10 @@ export interface ValuationInput {
  * parts or repair usually ask for roughly 20 to 40 % of the working price; this is an assumption, not measured data.
  */
 export const DEFECTIVE_PRICE_SHARE = 0.3;
+
+/** "Clearly more" in SetComparison: at least this share of the lower amount, and at least this many euros. */
+const CLEARLY_MORE_SHARE = 0.15;
+const CLEARLY_MORE_EUR = 3;
 
 const cents = (n: number) => Math.round(n * 100) / 100;
 const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
@@ -83,7 +96,7 @@ export function effectiveAnswer(check: ConditionCheck, answers: Record<string, C
 }
 
 /** Offers that the relevance check marked as defective, unless the user excluded them. */
-function defectivePrices(input: ValuationInput): number[] {
+function defectivePrices(input: Omit<ValuationInput, 'set'>): number[] {
   const prices = input.sources
     .flatMap((s) => s.comparables)
     .filter((c) => input.aiExcluded[c.url] === 'defective' && input.overrides[c.url] !== false)
@@ -95,6 +108,49 @@ function defectivePrices(input: ValuationInput): number[] {
 function mark(c: Comparable, excludedReason?: ExcludedReason): Comparable {
   const { excludedReason: _old, ...rest } = c;
   return excludedReason ? { ...rest, relevant: false, excludedReason } : { ...rest, relevant: true };
+}
+
+/** Values the item and, for a set, compares the lot with selling it piece by piece. The verdict is that of the lot. */
+export function evaluate(input: ValuationInput): { sources: SourceResult[]; pieceSources?: SourceResult[]; valuation: Valuation } {
+  const { set, ...lot } = input;
+  const { sources, valuation } = evaluateOffers(lot);
+  if (!set) return { sources, valuation };
+  const piece = evaluateOffers({
+    ...lot, sources: set.pieceSources, aiExcluded: set.aiExcluded, overrides: set.overrides, manual: [],
+  });
+  return {
+    sources,
+    pieceSources: piece.sources,
+    valuation: { ...valuation, setComparison: compareSet(set.pieces, valuation, piece.valuation, input.settings.yellowBandPct) },
+  };
+}
+
+/**
+ * The price of one piece follows the same rules as that of the lot: lowest relevant offer minus undercut, and the same
+ * answered checks (defective basis, discounts). They describe the state of the things at hand, and applying them to one
+ * side only would decide the comparison. Manual entries are prices of the lot and do not count for a piece.
+ */
+function compareSet(pieces: number, lot: Valuation, piece: Valuation, bandPct: number): SetComparison {
+  const base = { pieces, setPriceEur: lot.realisticPriceEur, pieceComparableCount: piece.comparableCount };
+  if (piece.comparableCount === 0) return { ...base, better: 'unknown' };
+  const piecePriceEur = piece.realisticPriceEur;
+  const piecesTotalEur = cents(piecePriceEur * pieces);
+  const clearlyMore = (a: number, b: number) =>
+    cents(a - b) >= CLEARLY_MORE_EUR && cents(a - b) >= cents(b * CLEARLY_MORE_SHARE);
+  return {
+    ...base,
+    piecePriceEur,
+    piecesTotalEur,
+    better:
+      lot.comparableCount === 0
+        ? 'unknown'
+        : clearlyMore(piecesTotalEur, lot.realisticPriceEur)
+          ? 'pieces'
+          : clearlyMore(lot.realisticPriceEur, piecesTotalEur)
+            ? 'set'
+            : 'similar',
+    pieceBelowThreshold: verdictFor(piecePriceEur, piece.effectiveThresholdEur, bandPct) === 'red',
+  };
 }
 
 /**
@@ -110,7 +166,7 @@ function mark(c: Comparable, excludedReason?: ExcludedReason): Comparable {
  * working offers. `relevant` always refers to a working item. Then each "discount" check answered "no" lowers the
  * price by its percentage, one after the other. The verdict uses the final price.
  */
-export function evaluate(input: ValuationInput): { sources: SourceResult[]; valuation: Valuation } {
+function evaluateOffers(input: Omit<ValuationInput, 'set'>): { sources: SourceResult[]; valuation: Valuation } {
   const { settings, overrides } = input;
 
   let sources = input.sources.map((s) => ({

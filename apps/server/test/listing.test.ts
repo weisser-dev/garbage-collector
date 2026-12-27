@@ -27,6 +27,21 @@ describe('listing facts', () => {
   });
 });
 
+describe('sets', () => {
+  const set = (pieces: number) => ({ ...state({ power: 'yes' }), identification: { ...identification, kind: 'set' as const, pieces } });
+  it('tells the writer the number of pieces, and only for sets', () => {
+    expect(listingFacts(set(6).identification, {})).toMatchObject({ setOfPieces: 6 });
+    expect(listingFacts(identification, {})).not.toHaveProperty('setOfPieces');
+  });
+  it('makes sure that the title says it', () => {
+    const title = (t: string, pieces = 6) => finishListing(text('Schön.', t), set(pieces)).title;
+    expect(title('Zinnbecher mit Hirsch')).toBe('6er-Set Zinnbecher mit Hirsch');
+    expect(['6 Zinnbecher', 'Kaffeeservice Goldrand', 'Zinnbecher Set'].map((t) => title(t))).toEqual(['6 Zinnbecher', 'Kaffeeservice Goldrand', 'Zinnbecher Set']);
+    expect(title('Becher um 1960')).toBe('6er-Set Becher um 1960');
+    expect(title(`Zinnbecher ${'x'.repeat(50)}`).length).toBeLessThanOrEqual(65);
+  });
+});
+
 describe('unsupported claims', () => {
   it.each(['Funktioniert einwandfrei.', 'Voll funktionsfähig!', 'Er ist wie neu.', 'Neuwertiger Controller'])('finds "%s"', (d) => {
     expect(unsupportedClaims(text(d), state())).toHaveLength(1);

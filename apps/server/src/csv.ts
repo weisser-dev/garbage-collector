@@ -1,4 +1,5 @@
-import type { Item } from '@gc/shared';
+import { CATEGORIES, type Item } from '@gc/shared';
+import { setPieces } from './lots.js';
 
 const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
   ['id', (i) => i.id],
@@ -13,6 +14,10 @@ const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
   ['brand', (i) => i.identification?.brand],
   ['model', (i) => i.identification?.model],
   ['category', (i) => i.identification?.category],
+  ['category_id', (i) => i.identification?.categoryId],
+  ['category_label_de', (i) => CATEGORIES.find((c) => c.id === i.identification?.categoryId)?.de],
+  ['kind', (i) => i.identification && (i.identification.kind ?? 'single')],
+  ['pieces', (i) => i.identification && (setPieces(i.identification) ?? 1)],
   ['condition', (i) => i.identification?.condition],
   ['summary_de', (i) => i.identification?.summary.de],
   ['summary_en', (i) => i.identification?.summary.en],
@@ -30,6 +35,9 @@ const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
   ['price_basis', (i) => priced(i) && `${i.valuation!.basis}${i.valuation!.basisEstimated ? ' (estimated)' : ''}`],
   ['base_price_eur', (i) => priced(i)?.basePriceEur],
   ['price_adjustments', (i) => priced(i)?.adjustments.map((a) => `${a.checkId}: ${a.pct} % off`).join('; ')],
+  ['piece_price_eur', (i) => i.valuation?.setComparison?.piecePriceEur],
+  ['pieces_total_eur', (i) => i.valuation?.setComparison?.piecesTotalEur],
+  ['better', (i) => i.valuation?.setComparison?.better],
   ['untested_checks', (i) => i.valuation?.untestedCheckIds.join('; ')],
   ['listing_title', (i) => i.listing?.title],
   ['listing_price_eur', (i) => i.listing?.priceEur],

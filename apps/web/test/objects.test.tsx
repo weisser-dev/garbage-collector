@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import type { Item } from '@gc/shared';
@@ -11,6 +11,8 @@ import { objectItems, sampleItems, sampleOverview } from '../src/mock/samples';
 import { memoryStore, UploadQueue } from '../src/queue/queue';
 import { Detail } from '../src/screens/Detail';
 
+// The detail screen asks which services exist; there is no server here.
+beforeEach(() => void vi.spyOn(api, 'providers').mockResolvedValue([]));
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();

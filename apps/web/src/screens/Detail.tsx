@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { Condition, Identification, Item, ManualEntry, SourceResult } from '@gc/shared';
+import { CATEGORIES, type CategoryId, type Condition, type Identification, Item, ManualEntry, SourceResult } from '@gc/shared';
 import { api, HttpError, isUnreachable } from '../api';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPercent, formatPrice, isBusy, needsCloseup, priceOf, verdictOf } from '../format';
+import { formatNumber, formatPercent, formatPrice, isBusy, isSet, kindLine, needsCloseup, piecesOf, priceOf, verdictOf } from '../format';
 import { decidedBy, explainValuation } from '../explain';
 import { itemName } from '../components/ItemCard';
 import { VerdictTag } from '../components/VerdictTag';
@@ -10,6 +10,9 @@ import { BackIcon, ExternalIcon, PencilIcon } from '../components/Icons';
 import { Gallery } from '../components/Gallery';
 import { QuickCheck } from '../components/QuickCheck';
 import { ListingBlock } from '../components/Listing';
+import { SalesImages } from '../components/SalesImages';
+import { SetComparisonBlock } from '../components/SetComparison';
+import { SetMark } from '../components/SetMark';
 import type { Run } from '../components/run';
 import type { UploadQueue } from '../queue/queue';
 import { Loading, Notice, Unreachable } from '../components/Notice';
@@ -59,6 +62,36 @@ function Comparables({ itemId, source, run, busy }: { itemId: string; source: So
     </ul>
   );
 }
+function SourcePanel({ itemId, source, run, busy }: { itemId: string; source: SourceResult; run: Run; busy: boolean }) {
+  const { t } = useI18n();
+  return (
+    <section className="panel">
+      <header className="panel-head">
+        <h3>{source.source === 'manual' ? t.detail.manualSource : brandNames[source.source]}</h3>
+        <span className={`status status-${source.status}`}>{t.detail.sourceStatus[source.status]}</span>
+      </header>
+      <p className="muted">
+        {[
+          source.totalOffers === undefined ? '' : t.detail.total(source.totalOffers),
+          source.query ? t.detail.query(source.query) : '',
+          source.fromCache ? t.detail.cached : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </p>
+      {source.message && <p className="muted">{source.message}</p>}
+      {safeUrl(source.searchUrl) && (
+        <a className="button button-small" href={source.searchUrl} target="_blank" rel="noopener noreferrer">
+          {t.detail.openSearch}
+          <ExternalIcon />
+          <span className="visually-hidden"> ({t.detail.newTab})</span>
+        </a>
+      )}
+      <Comparables itemId={itemId} source={source} run={run} busy={busy} />
+    </section>
+  );
+}
+
 function ManualForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) {
   const { t } = useI18n();
   const text = (n: number | undefined) => (n === undefined ? '' : String(n));
@@ -125,7 +158,7 @@ function ManualForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }
 }
 
 function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const id = item.identification;
   const initial = () => ({
     name: id?.name ?? '',
@@ -133,17 +166,22 @@ function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) 
     model: id?.model ?? '',
     condition: id?.condition ?? ('unknown' as Condition),
     queries: id?.searchQueries.join('\n') ?? '',
+    kind: id?.kind ?? ('single' as const),
+    pieces: String(piecesOf(item) ?? ''),
+    categoryId: id?.categoryId ?? ('' as const),
   });
   const [values, setValues] = useState(initial);
-  const [invalid, setInvalid] = useState(false);
+  const [invalid, setInvalid] = useState<'' | 'name' | 'pieces'>('');
   const stored = JSON.stringify(initial());
   useEffect(() => setValues(initial()), [stored]);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const name = values.name.trim();
-    if (!name) return setInvalid(true);
-    setInvalid(false);
+    if (!name) return setInvalid('name');
+    const pieces = Number(values.pieces.trim());
+    if (values.kind === 'set' && !(Number.isInteger(pieces) && pieces >= 2 && pieces <= 999)) return setInvalid('pieces');
+    setInvalid('');
     const queries = values.queries.split('\n').map((q) => q.trim()).filter(Boolean).slice(0, 3);
     const searchQueries = queries.length ? queries : [name];
     const patch: Partial<Identification> = {
@@ -152,6 +190,13 @@ function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) 
       model: values.model.trim(),
       condition: values.condition,
     };
+    const before = initial();
+    // Only a real change: the server may look up prices again for it.
+    if (values.kind !== before.kind || (values.kind === 'set' && values.pieces.trim() !== before.pieces)) {
+      patch.kind = values.kind;
+      patch.pieces = values.kind === 'set' ? pieces : 1;
+    }
+    if (values.categoryId && values.categoryId !== id?.categoryId) patch.categoryId = values.categoryId;
     // Sending search terms triggers a new price lookup, so only send them when they changed.
     if (JSON.stringify(searchQueries) !== JSON.stringify(id?.searchQueries)) patch.searchQueries = searchQueries;
     void run(() => api.patchItem(item.id, { identification: patch }));
@@ -160,7 +205,7 @@ function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) 
   const field = (key: 'name' | 'brand' | 'model', label: string) => (
     <label className="field">
       <span>{label}</span>
-      <input value={values[key]} aria-invalid={key === 'name' && invalid} onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
+      <input value={values[key]} aria-invalid={key === 'name' && invalid === 'name'} onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
     </label>
   );
 
@@ -171,6 +216,34 @@ function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) 
         {field('name', t.detail.name)}
         {field('brand', t.detail.brand)}
         {field('model', t.detail.model)}
+        <label className="field">
+          <span>{t.category.label}</span>
+          <select value={values.categoryId} onChange={(e) => setValues({ ...values, categoryId: e.target.value as CategoryId })}>
+            {!id?.categoryId && <option value="">{t.category.none}</option>}
+            {CATEGORIES.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c[language]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <fieldset>
+          <legend>{t.set.kind}</legend>
+          <div className="segmented">
+            {(['single', 'set'] as const).map((kind) => (
+              <label key={kind}>
+                <input type="radio" name={`kind-${item.id}`} checked={values.kind === kind} onChange={() => setValues({ ...values, kind })} />
+                <span>{kind === 'set' ? t.set.name : t.set.single}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        {values.kind === 'set' && (
+          <label className="field">
+            <span>{t.set.count}</span>
+            <input inputMode="numeric" value={values.pieces} aria-invalid={invalid === 'pieces'} onChange={(e) => setValues({ ...values, pieces: e.target.value })} />
+          </label>
+        )}
         <label className="field">
           <span>{t.detail.condition}</span>
           <select value={values.condition} onChange={(e) => setValues({ ...values, condition: e.target.value as Condition })}>
@@ -186,7 +259,7 @@ function EditForm({ item, run, busy }: { item: Item; run: Run; busy: boolean }) 
           <textarea rows={3} value={values.queries} onChange={(e) => setValues({ ...values, queries: e.target.value })} />
           <small className="muted">{t.detail.queriesHint}</small>
         </label>
-        {invalid && <Notice tone="error">{t.detail.nameRequired}</Notice>}
+        {invalid && <Notice tone="error">{invalid === 'name' ? t.detail.nameRequired : t.set.countInvalid}</Notice>}
         <button type="submit" className="button" disabled={busy}>
           {t.common.save}
         </button>
@@ -388,6 +461,7 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
               </Notice>
             )}
           </div>
+          <SalesImages item={item} run={run} busy={busy} ready={ready && !finding} apply={apply} />
           {item.listing && open && <ListingBlock key={item.id} item={item} run={run} writing={writing} onRewrite={() => void write(true)} />}
         </>
       )}
@@ -395,8 +469,10 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
       <header className="detail-head">
         <h1>{name}</h1>
         {ident && (ident.brand || ident.model) && <p className="muted">{[ident.brand, ident.model].filter(Boolean).join(' · ')}</p>}
+        {kindLine(item, language) && <p>{kindLine(item, language)}</p>}
         <div aria-live="polite" className="detail-state">
           <VerdictTag item={item} />
+          <SetMark item={item} />
           {price !== undefined && <strong className="head-price">{formatPrice(price, locale)}</strong>}
         </div>
       </header>
@@ -435,7 +511,7 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
             <div className="focus-info">
               <p>
                 <strong>{t.detail.position}:</strong> {focus.position[language]}
-                {focus.pieces > 1 && <> · {t.item.pieces(focus.pieces)}</>}
+                {ident?.kind === undefined && focus.pieces > 1 && <> · {t.item.pieces(focus.pieces)}</>}
               </p>
               <p className="muted">
                 {t.item.fromPhoto(focus.fromPhoto, focus.ofTotal)}. {t.detail.overviewHint}
@@ -525,36 +601,25 @@ export function Detail({ id, state, queue }: { id: string; state: ItemsState; qu
               </section>
             )}
 
+            {isSet(item) && <SetComparisonBlock item={item} />}
+
             <section>
-              <h2>{t.detail.prices}</h2>
+              <h2>{isSet(item) ? t.set.setOffers : t.detail.prices}</h2>
               {item.sources.length === 0 && <p className="muted">{t.detail.noSources}</p>}
               {item.sources.map((source) => (
-                <section className="panel" key={source.source}>
-                  <header className="panel-head">
-                    <h3>{source.source === 'manual' ? t.detail.manualSource : brandNames[source.source]}</h3>
-                    <span className={`status status-${source.status}`}>{t.detail.sourceStatus[source.status]}</span>
-                  </header>
-                  <p className="muted">
-                    {[
-                      source.totalOffers === undefined ? '' : t.detail.total(source.totalOffers),
-                      source.query ? t.detail.query(source.query) : '',
-                      source.fromCache ? t.detail.cached : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                  {source.message && <p className="muted">{source.message}</p>}
-                  {safeUrl(source.searchUrl) && (
-                    <a className="button button-small" href={source.searchUrl} target="_blank" rel="noopener noreferrer">
-                      {t.detail.openSearch}
-                      <ExternalIcon />
-                      <span className="visually-hidden"> ({t.detail.newTab})</span>
-                    </a>
-                  )}
-                  <Comparables itemId={item.id} source={source} run={run} busy={locked} />
-                </section>
+                <SourcePanel key={source.source} itemId={item.id} source={source} run={run} busy={locked} />
               ))}
             </section>
+
+            {isSet(item) && item.pieceSources?.length ? (
+              <section>
+                <h2>{t.set.pieceOffers}</h2>
+                <p className="muted">{t.set.pieceOffersHint}</p>
+                {item.pieceSources.map((source) => (
+                  <SourcePanel key={source.source} itemId={item.id} source={source} run={run} busy={locked} />
+                ))}
+              </section>
+            ) : null}
 
             <ManualForm key={`manual-${item.id}`} item={item} run={run} busy={locked} />
             <EditForm key={`edit-${item.id}`} item={item} run={run} busy={locked} />

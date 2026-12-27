@@ -21,6 +21,10 @@ It is a self-hosted web app (installable PWA, German and English) for one househ
 - **Quick checks.** Where it moves the price, the app asks two or three yes/no questions that fit the object: does it
   power on, is the charging cable there, is the set complete. "No" on function compares with defective offers; a
   missing cable takes off a percentage. Unanswered, the price assumes a working item and says so.
+- **Set or single.** The app says whether something is one thing or a set, and for sets of similar pieces whether the lot
+  or its pieces would bring more. See [below](#set-or-single).
+- **Categories.** Every item gets one of 23 fixed categories. Items from older versions can be sorted afterwards in one go,
+  without looking at the photos again.
 - **Prices.** Current offers from Kleinanzeigen (crawled, see below) and eBay (official Browse API), plus numbers you type in yourself.
   A second model pass sorts out accessories, defective items, wanted ads and different models.
 - **Verdict.** You set a threshold (default 20 EUR, shipping on top). The realistic price is the cheapest comparable
@@ -32,9 +36,12 @@ It is a self-hosted web app (installable PWA, German and English) for one househ
 - **Photo clean-up.** "Basic" fixes rotation, light and sharpness. With the Codex CLI there is also a generative
   clean-up with a plain background; it redraws the picture and can smooth away small scratches, so compare it with the
   original before you use it. The original is never changed.
+- **Generated sales picture.** With the Codex CLI, an image model can draw a clean picture of the object for the ad. It is
+  not a photo; see [below](#generated-sales-pictures).
 - **Export.** CSV of the whole batch for the estate paperwork.
 
-The prompts are plain skill files in [`skills/`](skills): `appraise-item`, `find-objects`, `group-photos`, `write-listing`.
+The prompts are plain skill files in [`skills/`](skills): `appraise-item`, `find-objects`, `group-photos`, `write-listing`,
+`sales-picture`, `second-look`, `assign-categories`.
 
 Known limits: the price for a defective item without defective offers to compare with is a flat 30 % of the working
 price, an assumption, not data. The relevance check does not separate new from used offers. In batches of more than 20
@@ -51,8 +58,12 @@ keeps the overview photo. Things sold as one lot stay together: numbered volumes
 You can switch the check off for a batch, or start it for a single item later. Uploads that are processed at once are
 not checked.
 
-- **Unreadable things are not guessed.** A spine that is too dark, blurred or cut off becomes an item that asks for a
-  close-up. It is not priced. Photograph it alone and merge the two, retry it anyway, or delete it.
+- **Unreadable things get a second look.** A spine that is too dark, small or partly covered is cut out again, enlarged,
+  given more contrast and shown once to the model for second opinions. It may complete a title only when the visible
+  letters leave exactly one known work; the item then says "Title completed from a partly covered spine - check it".
+  Things that are clearly nothing to sell are dropped at this point.
+- **What stays unreadable is not guessed.** It becomes an item that asks for a close-up and is not priced. Photograph it
+  alone and merge the two, name it yourself, or delete it. Retry repeats the second look.
 - **There is a limit**, 30 objects per photo by default (2 to 60 in the settings). Things that are completely in the
   picture come first, rows cut off by its edge last. The last item says when there was more.
 - **Every object costs** one identification (two with a second opinion) and one price lookup. A shelf of 30 books takes
@@ -62,8 +73,39 @@ not checked.
   visible, and the price is that of any edition.
 - If the check fails, the photo is processed as one item and says so.
 
-The photo is searched at 2000 px. One shelf board per photo, from the front and in good light, reads much better than a
+Photos are stored with up to 4000 px, cut-outs come from that file; the search itself uses 2000 px. That is up to four times
+the disk space of earlier versions, typically 1 to 4 MB per photo. One shelf board per photo, from the front and in good light, reads much better than a
 whole bookcase.
+
+## Set or single
+
+Six matching cups, a coffee service or volumes 1 to 6 are appraised as a set: the search looks for sets, and offers for a
+single piece do not count. The verdict is always about the set as one lot.
+
+If the pieces are about alike and also sell one by one, the app looks up a second time what ONE piece costs, multiplies
+it by the number of pieces and tells you which way brings more. "More" means at least 15 % and 3 EUR; anything in between
+is "similar". It also says when a single piece alone would be below your threshold: six small ads, parcels and
+chats for a few euros each are rarely worth it. Discounts from the quick checks apply to both sides alike.
+
+- **It rests on asking prices, often on few offers.** One cheap or unusual ad can turn the result. Look at the offers
+  behind it; you can exclude any of them by hand, on both sides.
+- **It assumes that every piece finds a buyer** at the price of the cheapest single offer. In practice the best pieces go
+  and the rest stays.
+- **Mixed sets get no comparison.** The pot of a coffee service is not worth the same as a saucer, so one price times
+  the number of pieces would be wrong.
+- Whether an ad is for one piece or for several is read from its title, by the model and by a few fixed rules. Titles that
+  say nothing about it count as one piece.
+- Sets with a comparison need two Kleinanzeigen searches instead of one, with the usual pause in between.
+
+## Generated sales pictures
+
+"Generate picture" lets the image model of the Codex CLI draw the object on a plain background from your photos; for a
+set, all its pieces. It takes one to five minutes. Up to six pictures are kept per item, your photos are not changed.
+
+**A generated picture is not a photo.** The model draws the object anew. It can smooth away scratches and chips,
+change patterns and lettering, or invent parts that no photo shows. Compare it with the original before you use it, and do
+not use it if it shows the object better than it is. Buyers on Kleinanzeigen expect real photos of the real thing: put
+those in the ad as well, and say that the picture was generated.
 
 ## AI providers
 
@@ -82,7 +124,7 @@ The CLI providers are meant for your own use with your own login. Do not put an 
 subscription in front of other people. The CLIs are started without tools, without your user configuration and in an
 empty directory; the photo is treated as data.
 
-Tested end to end: `claude-cli` for everything, `codex-cli` for identification and photo clean-up. The API and Ollama
+Tested end to end: `claude-cli` for everything, `codex-cli` for identification, photo clean-up and sales pictures. The API and Ollama
 providers are covered by unit tests only so far.
 
 ## Price sources and their limits
@@ -94,7 +136,7 @@ type in what you see instead: every item has a link that opens the search for yo
 
 The crawler is deliberately modest and these limits are fixed in the code:
 
-- no login, public search result pages only, one request per item
+- no login, public search result pages only, one request per item (two for a set whose pieces are priced as well)
 - one request at a time, with a pause in between (at least 2 s, default 4 s), results cached for 24 hours
 - only title, price, date and link are kept; no seller names, phone numbers, locations or pictures
 - no evasion: no captcha solving, no proxies, no fake browser fingerprints. When the site says no, the app stops asking for 30 minutes.

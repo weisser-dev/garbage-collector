@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "categoryId"],
+        "properties": {
+          "id": { "type": "integer", "description": "Number of the item as given." },
+          "categoryId": {
+            "type": "string",
+            "enum": ["books", "media", "electronics", "photo-optics", "appliances", "kitchenware", "porcelain-ceramics", "glass-crystal", "cutlery-silver", "metalware", "clocks-watches", "jewelry", "art-pictures", "decoration", "furniture", "lamps", "textiles-clothing", "toys", "musical-instruments", "tools-garden", "sports-leisure", "collectibles", "other"]
+          }
+        }
+      }
+    }
+  }
+}

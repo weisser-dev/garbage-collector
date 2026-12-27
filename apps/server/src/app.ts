@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import fastifyMultipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
-import type { ApiError, Item, ItemEvent, Photo } from '@gc/shared';
+import { type ApiError, CATEGORIES, type Item, type ItemEvent, type Photo } from '@gc/shared';
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { Config } from './config.js';
@@ -38,11 +38,15 @@ const patchSchema = z.object({
       brand: text(100),
       model: text(100),
       category: text(100),
+      categoryId: z.enum(CATEGORIES.map((c) => c.id)),
       condition: z.enum(['new', 'good', 'used', 'defective', 'unknown']),
       conditionNotes: bilingual,
       summary: bilingual,
       searchQueries: z.array(text(100).min(1)).min(1).max(3),
       confidence: z.number().min(0).max(1),
+      kind: z.enum(['single', 'set']),
+      pieces: z.number().int().min(1).max(999),
+      pieceSearchQueries: z.array(text(100).min(1)).max(2),
       checks: z
         .array(
           z.object({
@@ -91,13 +95,15 @@ function parseBody<T>(schema: z.ZodType<T>, body: unknown, code: string): T {
   throw new AppError(code, `${issue?.path.join('.') || 'body'}: ${issue?.message ?? 'invalid'}`);
 }
 
-/** Readable name for a downloaded photo: "Bosch PSB 550 RE 2.jpg". */
-function downloadName(item: Item | undefined, photoId: string): string {
+/** Readable name for a download: "Bosch PSB 550 RE 2.jpg", "Bosch PSB 550 RE Verkaufsbild 1.jpg". */
+function downloadName(item: Item | undefined, imageId: string): string {
   const name = (item?.identification?.name ?? item?.originalName.replace(/\.\w+$/, '') ?? '')
     .replace(/[^\p{L}\p{N} ._-]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const index = (item?.photos.findIndex((p) => p.id === photoId) ?? 0) + 1;
+  const sales = item?.salesImages?.findIndex((s) => s.id === imageId) ?? -1;
+  if (sales >= 0) return `${name || 'photo'} Verkaufsbild ${sales + 1}.jpg`;
+  const index = (item?.photos.findIndex((p) => p.id === imageId) ?? 0) + 1;
   return `${name || 'photo'}${(item?.photos.length ?? 1) > 1 ? ` ${index}` : ''}.jpg`;
 }
 
@@ -257,11 +263,16 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   app.post<{ Params: { id: string } }>('/api/items/:id/split', async (req) =>
     pipeline.split(req.params.id, parseBody(splitSchema, req.body, 'invalid_split').photoIds),
   );
+  app.post('/api/categories/assign', async () => ({ assigned: await pipeline.assignCategories() }));
   app.post<{ Params: { id: string } }>('/api/items/:id/listing', async (req) =>
     pipeline.writeListing(req.params.id, parseBody(listingSchema, req.body ?? {}, 'invalid_request').regenerate ?? false),
   );
   app.post<{ Params: { id: string; photoId: string } }>('/api/items/:id/photos/:photoId/enhance', async (req) =>
     pipeline.enhancePhoto(req.params.id, req.params.photoId, parseBody(enhanceSchema, req.body, 'invalid_request').method),
+  );
+  app.post<{ Params: { id: string } }>('/api/items/:id/sales-image', async (req) => pipeline.drawSalesImage(req.params.id));
+  app.delete<{ Params: { id: string; imageId: string } }>('/api/items/:id/sales-image/:imageId', async (req) =>
+    pipeline.deleteSalesImage(req.params.id, req.params.imageId),
   );
   app.post<{ Params: { id: string } }>('/api/items/:id/retry', async (req) => pipeline.retry(req.params.id));
   app.delete<{ Params: { id: string } }>('/api/items/:id', async (req, reply) => {
@@ -302,10 +313,10 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
   });
 
   app.get<{ Params: { file: string }; Querystring: { download?: string } }>('/media/:file', async (req, reply) => {
-    const photoId = MEDIA_NAME.exec(req.params.file)?.[1];
-    if (!photoId) throw new AppError('not_found', 'File not found', 404);
+    const imageId = MEDIA_NAME.exec(req.params.file)?.[1];
+    if (!imageId) throw new AppError('not_found', 'File not found', 404);
     if (req.query.download === '1') {
-      const name = downloadName(store.findByPhoto(photoId), photoId);
+      const name = downloadName(store.findByImage(imageId), imageId);
       const ascii = name.normalize('NFKD').replace(/[^\x20-\x7e]/g, '');
       reply.header('content-disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`);
     }

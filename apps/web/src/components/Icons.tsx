@@ -72,3 +72,10 @@ export function VerdictIcon({ verdict }: { verdict: Verdict }) {
     </Icon>
   );
 }
+export const ImageIcon = () => (
+  <Icon>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <circle cx="9" cy="10" r="1.6" />
+    <path d="m4 18 5-5 4 4 3-3 4 4" />
+  </Icon>
+);

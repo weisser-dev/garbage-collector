@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import type { Item } from '@gc/shared';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPercent, formatPrice, needsCloseup, priceOf, verdictOf } from '../format';
-import { decidedBy, needsCheck } from '../explain';
+import { formatNumber, formatPercent, formatPrice, kindLine, needsCloseup, priceOf, verdictOf } from '../format';
+import { decidedBy, needsCheck, setCardLine } from '../explain';
 import { CheckIcon } from './Icons';
 import { VerdictTag } from './VerdictTag';
+import { SetMark } from './SetMark';
 
 export function itemName(item: Item, fallback: string): string {
   return item.identification?.name || item.focus?.label || item.originalName || fallback;
@@ -36,7 +37,7 @@ function CardDelete({ name, onDelete }: { name: string; onDelete: () => void }) 
 
 /** With `selection` the card is picked instead of opened. */
 export function ItemCard({ item, selection, onDelete }: { item: Item; selection?: Selection; onDelete?: () => void }) {
-  const { t, locale } = useI18n();
+  const { t, locale, language } = useI18n();
   const id = item.identification;
   const name = itemName(item, t.item.unnamed);
   const makes = [id?.brand, id?.model].filter(Boolean).join(' · ');
@@ -46,6 +47,8 @@ export function ItemCard({ item, selection, onDelete }: { item: Item; selection?
   const who = decidedBy(item, t, locale);
   const closeup = needsCloseup(item);
   const focus = item.focus;
+  const kind = kindLine(item, language);
+  const setLine = setCardLine(item, t, locale);
 
   return (
     <article className={`card card-${verdictOf(item)}${selection?.selected ? ' is-selected' : ''}`} data-testid="item-card">
@@ -71,13 +74,17 @@ export function ItemCard({ item, selection, onDelete }: { item: Item; selection?
           )}
         </h2>
         {makes && <p className="muted">{makes}</p>}
+        {kind && <p className="card-kind">{kind}</p>}
         {focus && (
           <p className="card-origin muted">
             {t.item.fromPhoto(focus.fromPhoto, focus.ofTotal)}
-            {focus.pieces > 1 && <strong> · {t.item.pieces(focus.pieces)}</strong>}
+            {id?.kind === undefined && focus.pieces > 1 && <strong> · {t.item.pieces(focus.pieces)}</strong>}
           </p>
         )}
-        <VerdictTag item={item} />
+        <div className="card-marks">
+          <VerdictTag item={item} />
+          <SetMark item={item} />
+        </div>
         {needsCheck(item) && (
           <span className="hint">
             <CheckIcon />
@@ -115,6 +122,7 @@ export function ItemCard({ item, selection, onDelete }: { item: Item; selection?
           )}
         </dl>
       )}
+      {setLine && <p className="card-note set-line">{setLine}</p>}
       {closeup ? (
         <>
           <p className="card-note">{t.closeup.card}</p>

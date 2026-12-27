@@ -1,5 +1,5 @@
 /** Sample items for the dev mock and the tests: one per state. */
-import type { Item, Photo, Verdict } from '@gc/shared';
+import type { CategoryId, Comparable, Item, Photo, SetComparison, SourceResult, Verdict } from '@gc/shared';
 
 const picture = (background: string, shape: string) =>
   `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300"><rect width="400" height="300" fill="${background}"/><g fill="#3b3a36">${shape}</g></svg>`)}`;
@@ -44,6 +44,8 @@ function priced(id: string, minute: number, image: string, name: string, brand: 
       searchQueries: [`${brand} ${name}`, name],
       confidence: verdict === 'green' ? 0.92 : 0.84,
       checks: [],
+      kind: 'single',
+      pieces: 1,
     },
     identifiedBy: { provider: 'claude-cli', model: 'haiku' },
     sources: [
@@ -82,6 +84,45 @@ function priced(id: string, minute: number, image: string, name: string, brand: 
   });
 }
 
+/** Rough imitation of the server's set comparison. */
+export function compareSet(setPriceEur: number, pieces: number, sources: SourceResult[], thresholdEur = 20): SetComparison {
+  const offers: Comparable[] = sources.flatMap((s) => s.comparables).filter((c) => c.relevant);
+  const base = { pieces, setPriceEur, pieceComparableCount: offers.length };
+  if (offers.length === 0) return { ...base, better: 'unknown' };
+  const piecePriceEur = Math.max(1, Math.min(...offers.map((c) => c.priceEur)) - 1);
+  const piecesTotalEur = piecePriceEur * pieces;
+  const clearly = (a: number, b: number) => a >= b * 1.15 && a - b >= 3;
+  return {
+    ...base,
+    piecePriceEur,
+    piecesTotalEur,
+    better: clearly(piecesTotalEur, setPriceEur) ? 'pieces' : clearly(setPriceEur, piecesTotalEur) ? 'set' : 'similar',
+    pieceBelowThreshold: piecePriceEur < thresholdEur * 0.8,
+  };
+}
+
+/** A set of six with offers for one piece; `piece` is the cheapest of them. */
+function setItem(id: string, minute: number, image: string, name: string, brand: string, piece: number): Item {
+  const item = priced(id, minute, image, name, brand, 'red', 15, 28);
+  item.identification = { ...item.identification!, kind: 'set', pieces: 6, pieceSearchQueries: [`${brand} ${name} einzeln`] };
+  const single = (n: number, title: string, price: number, relevant = true) => ({ ...offer(n, title, price, relevant), url: `https://www.kleinanzeigen.de/s-anzeige/example/${id}-${n}` });
+  item.pieceSources = [
+    {
+      source: 'kleinanzeigen',
+      status: 'ok',
+      query: `${brand} ${name} einzeln`,
+      totalOffers: 12,
+      fetchedAt: '2026-12-27T10:00:00Z',
+      searchUrl: 'https://www.kleinanzeigen.de/s-suchanfrage.html',
+      comparables: [single(1, `Ein Stück ${brand} ${name}`, piece), single(2, `${brand} ${name}, einzelnes Teil`, piece + 2), single(3, `6 × ${name} im Karton`, 25, false)],
+    },
+  ];
+  item.valuation = { ...item.valuation!, setComparison: compareSet(14, 6, item.pieceSources) };
+  return item;
+}
+
+const glasses = picture('#c4ccc0', [50, 170, 290].map((x) => `<path d="M${x} 70h60c0 60-10 80-24 86v60h18v12h-48v-12h18v-60c-14-6-24-26-24-86z"/>`).join(''));
+
 /** Electronics with several photos, open questions and a second opinion. */
 function ipodItem(): Item {
   const item = priced('ipod', 12, ipod, 'iPod Classic 80 GB', 'Apple', 'green', 60, 95);
@@ -99,6 +140,7 @@ function ipodItem(): Item {
 function cutleryItem(): Item {
   const item = priced('cutlery', 11, cutlery, 'Besteck-Set 30-teilig', 'WMF', 'yellow', 23, 80);
   item.photos = [photo('cutlery-1', cutlery), photo('cutlery-2', box), photo('cutlery-3', cutlery)];
+  item.identification = { ...item.identification!, kind: 'set', pieces: 30, pieceSearchQueries: [] };
   item.groupingNote = 'Not sure whether the third photo belongs to this set.';
   item.identification!.checks = [{ id: 'complete', question: { de: 'Vollständig?', en: 'Complete?' }, ifNo: 'discount', discountPct: 30 }];
   return item;
@@ -140,11 +182,12 @@ export function objectItems(from: Overview): Item[] {
   ];
   return objects.map(({ label, position, pieces, cover, found }, index) => {
     const id = `${from.groupId}-${index + 1}`;
+    const kind: [CategoryId, string] = index < 2 ? ['books', 'Roman'] : ['metalware', 'Zinnbecher'];
     const photos = [photo(`${id}-cut`, cover), photo(`${id}-all`, from.image, from.fromPhoto)];
     const base: Item = found ?? make(id, 0, cover, { status: 'error', error: { code: 'needs_closeup', message: 'The object could not be recognised.' } });
     return {
       ...base,
-      identification: base.identification && { ...base.identification, model: undefined },
+      identification: base.identification && { ...categorised(base, kind).identification!, model: undefined, kind: pieces > 1 ? 'set' : 'single', pieces, pieceSearchQueries: [] },
       id,
       batchId: from.batchId,
       createdAt: from.createdAt,
@@ -158,7 +201,29 @@ export function objectItems(from: Overview): Item[] {
   });
 }
 
+/** Fixed category and free-text kind of the samples. The controller has none, like an item of an older version. */
+const kinds: Record<string, [CategoryId | undefined, string]> = {
+  ipod: ['electronics', 'MP3-Player'],
+  cutlery: ['cutlery-silver', 'Besteck'],
+  controller: [undefined, 'Gamepad'],
+  pricing: ['lamps', 'Tischlampe'],
+  green: ['photo-optics', 'Kamera'],
+  yellow: ['lamps', 'Schreibtischlampe'],
+  red: ['porcelain-ceramics', 'Becher'],
+  glasses: ['glass-crystal', 'Weinglas'],
+  cups: ['porcelain-ceramics', 'Tasse'],
+};
+
+function categorised(item: Item, kind = kinds[item.id]): Item {
+  if (!item.identification || !kind) return item;
+  return { ...item, identification: { ...item.identification, categoryId: kind[0], category: kind[1] } };
+}
+
 export function sampleItems(): Item[] {
+  return uncategorisedSamples().map((item) => categorised(item));
+}
+
+function uncategorisedSamples(): Item[] {
   return [
     ipodItem(),
     cutleryItem(),
@@ -177,4 +242,38 @@ export function sampleItems(): Item[] {
     make('unknown', 3, box, { valuation: { comparableCount: 0, offerCount: 0, minPriceEur: 0, maxPriceEur: 0, medianPriceEur: 0, realisticPriceEur: 0, effectiveThresholdEur: 20, verdict: 'unknown', saleChance: 'low', saleChanceScore: 0, basis: 'working', basePriceEur: 0, adjustments: [], untestedCheckIds: [] } }),
     make('error', 2, box, { status: 'error', error: { code: 'provider-failed', message: 'The model did not return a usable answer.' } }),
   ];
+}
+
+/** Two sets of six: one worth more piece by piece, one worth more as a lot. */
+export function setItems(): Item[] {
+  return [setItem('glasses', 16, glasses, 'Römer Weingläser', 'Nachtmann', 6), setItem('cups', 15, mug, 'Kaffeetassen', 'Winterling', 2)].map((item) => categorised(item));
+}
+
+/** A large stock for trying out filters and speed (`?many=350`): shelf photos of nine objects, a few without category. */
+export function manyItems(count: number): Item[] {
+  const kindsOfThing: [CategoryId, string, string][] = [
+    ['books', 'Roman', spine('#7a3b30')],
+    ['books', 'Sachbuch', spine('#44506b')],
+    ['porcelain-ceramics', 'Vase', mug],
+    ['glass-crystal', 'Glas', glasses],
+    ['metalware', 'Zinnteller', mug],
+    ['lamps', 'Lampe', lamp],
+    ['electronics', 'Radio', ipod],
+    ['toys', 'Modellauto', box],
+    ['decoration', 'Figur', box],
+    ['media', 'Schallplatte', box],
+    ['other', 'Kiste', box],
+  ];
+  const verdicts = ['green', 'yellow', 'red', 'red'] as const;
+  return Array.from({ length: count }, (_, i) => {
+    const [categoryId, kind, image] = kindsOfThing[i % kindsOfThing.length]!;
+    const verdict = verdicts[i % verdicts.length]!;
+    const price = verdict === 'green' ? 25 + (i % 40) : verdict === 'yellow' ? 18 + (i % 5) : 3 + (i % 10);
+    const item = priced(`many-${i}`, -i, image, `${kind} Nr. ${i + 1}`, 'Fundus', verdict, price + 1, price * 2);
+    const group = Math.floor(i / 9);
+    return {
+      ...categorised(item, [i % 17 === 0 ? undefined : categoryId, kind]),
+      focus: { label: kind, position: { de: 'im Regal', en: 'on the shelf' }, pieces: 1, fromPhoto: `IMG_regal_${group + 1}.jpg`, groupId: `many-shelf-${group}`, ofTotal: 9 },
+    };
+  });
 }

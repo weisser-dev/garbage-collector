@@ -1,4 +1,5 @@
 import type { CheckAnswer, Identification, Item, ObjectFocus } from '@gc/shared';
+import { setPieces } from './lots.js';
 import type { ListingText } from './skill.js';
 
 export const MAX_TITLE = 65;
@@ -13,6 +14,7 @@ export function listingFacts(identification: Identification, answers: Record<str
     model: model ?? null,
     category,
     confidence,
+    ...((setPieces(identification) ?? 1) > 1 && { setOfPieces: setPieces(identification) }),
     condition,
     conditionNotes: conditionNotes.de,
     summary: summary.de,
@@ -59,9 +61,17 @@ export function unsupportedClaims(text: ListingText, state: State): string[] {
   return problems;
 }
 
-/** Cuts the title at a word and adds the statement about function if the model left it out. */
+const SAYS_SET = /set\b|service|satz\b|konvolut|sammlung|teilig|tlg|bände|\bband \d+\s?(?:-|–|bis)|\bpaar\b/i;
+
+/** A buyer must see in the title that the price is for several pieces. */
+function titleForSet(title: string, pieces: number | undefined): string {
+  if (!pieces || pieces < 2 || SAYS_SET.test(title) || new RegExp(`(?<!\\d)${pieces}(?!\\d)`).test(title)) return title;
+  return `${pieces}er-Set ${title}`;
+}
+
+/** Cuts the title at a word, names the number of pieces of a set if the model did not, and adds the statement about function if the model left it out. */
 export function finishListing(text: ListingText, state: State): ListingText {
-  let title = text.title;
+  let title = titleForSet(text.title, setPieces(state.identification));
   if (title.length > MAX_TITLE) {
     const cut = title.slice(0, MAX_TITLE + 1);
     title = cut.slice(0, cut.lastIndexOf(' ') > 30 ? cut.lastIndexOf(' ') : MAX_TITLE).replace(/[\s,;:–|/-]+$/, '');

@@ -112,7 +112,7 @@ export function codexCli(env: NodeJS.ProcessEnv): Provider {
       return withWorkDir({}, async (cwd) => {
         const out = await run({
           command: 'codex',
-          args: codexArgs({ cwd, imagePaths: await writeImages(cwd, [req.image]), imageTool: true }),
+          args: codexArgs({ cwd, imagePaths: await writeImages(cwd, req.images), imageTool: true }),
           input: req.prompt,
           cwd,
           env: cliEnv(env),

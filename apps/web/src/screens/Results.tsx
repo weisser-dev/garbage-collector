@@ -4,16 +4,36 @@ import { api, HttpError, isUnreachable } from '../api';
 import { thresholdOf } from '../explain';
 import type { UploadQueue } from '../queue/queue';
 import { useI18n } from '../i18n';
-import { formatNumber, formatPrice, groupByPhoto, isBusy, needsCloseup, selectItems, summarize, verdictOf, type SortKey } from '../format';
+import { formatNumber, formatPrice, categoryLabel, categoryOf, groupByCategory, groupByPhoto, isBusy, isSet, needsCloseup, selectItems, summarize, verdictOf, type CategoryKey, type PhotoGroup, type SortKey } from '../format';
 import { ItemCard, itemName } from '../components/ItemCard';
 import { VerdictIcon } from '../components/Icons';
+import { AssignCategories } from '../components/AssignCategories';
 import { Loading, Notice, Unreachable } from '../components/Notice';
 import type { ItemsState } from '../items/useItems';
 
 export interface ListView {
   filter: Verdict | 'all';
+  /** Only sets, on top of the verdict filter. */
+  setsOnly: boolean;
+  category: CategoryKey | 'all';
+  /** How many cards are rendered; kept here so that coming back shows as many as before. */
+  limit: number;
   sort: SortKey;
   minPrice: string;
+}
+
+/** Hundreds of cards at once make every tap slow on a phone. */
+export const PAGE = 60;
+
+/** Whole entries until the limit is reached, so a photo group is never cut apart. */
+function firstEntries(entries: (Item | PhotoGroup)[], limit: number) {
+  let count = 0;
+  let end = 0;
+  while (end < entries.length && count < limit) {
+    const entry = entries[end++]!;
+    count += 'items' in entry ? entry.items.length : 1;
+  }
+  return { entries: entries.slice(0, end), count };
 }
 
 const verdicts: Verdict[] = ['green', 'yellow', 'red', 'unknown'];
@@ -47,8 +67,8 @@ interface Props {
   settings?: Settings;
 }
 
-export function Results({ state, view, onView, queue, settings }: Props) {
-  const { t, locale } = useI18n();
+export function Results({ state, view, onView: update, queue, settings }: Props) {
+  const { t, locale, language } = useI18n();
   const { items, phase, live, reload } = state;
   const { openBatches } = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   /** null = not selecting; otherwise the picked ids in tap order. */
@@ -57,12 +77,28 @@ export function Results({ state, view, onView, queue, settings }: Props) {
   const [working, setWorking] = useState(false);
   const [problem, setProblem] = useState('');
 
+  /** Another selection starts at the top of the list again. */
+  const onView = (next: ListView) => update({ ...next, limit: PAGE });
+
   if (phase === 'loading') return <Loading />;
   if (phase === 'error' && items.length === 0) return <Unreachable onRetry={reload} />;
 
   const { counts, greenSum } = summarize(items);
   const min = view.minPrice.trim() === '' ? undefined : Number(view.minPrice.replace(',', '.'));
-  const shown = selectItems(items, view.filter, Number.isFinite(min) ? min : undefined, view.sort);
+  const setCount = items.filter(isSet).length;
+  // Without any set left the chip is gone, so its filter must not stay on.
+  const setsOnly = view.setsOnly && setCount > 0;
+  const selected = selectItems(items, view.filter, Number.isFinite(min) ? min : undefined, view.sort);
+  const categories = groupByCategory(items);
+  const uncategorised = items.filter((i) => i.identification && !i.identification.categoryId).length;
+  // Like the sets filter: a category without items left must not keep filtering.
+  const category = categories.some((c) => c.key === view.category) ? view.category : 'all';
+  const shown = selected.filter((i) => (!setsOnly || isSet(i)) && (category === 'all' || categoryOf(i) === category));
+  const categoryName = (key: CategoryKey) => (key === 'none' ? t.category.none : categoryLabel(key, language));
+  const grouped = view.sort === 'category';
+  // Grouped by category, the photo blocks are off: one shelf photo spreads over several categories.
+  const groups = grouped ? groupByCategory(shown) : [];
+  const page = firstEntries(grouped ? groups.flatMap((g) => g.items) : groupByPhoto(shown), view.limit);
   // Waiting items this device is not about to start by itself.
   const stuck = items.filter((i) => i.status === 'waiting' && !openBatches.includes(i.batchId));
   const chosen = picked?.filter((id) => items.some((i) => i.id === id)) ?? [];
@@ -167,7 +203,7 @@ export function Results({ state, view, onView, queue, settings }: Props) {
               <strong>{formatPrice(greenSum, locale)}</strong>
             </div>
             <div className="chips" role="group" aria-label={t.results.title}>
-              <button type="button" className="chip" aria-pressed={view.filter === 'all'} onClick={() => onView({ ...view, filter: 'all' })}>
+              <button type="button" className="chip" aria-pressed={view.filter === 'all' && !setsOnly} onClick={() => onView({ ...view, filter: 'all', setsOnly: false })}>
                 {t.results.filterAll} <b>{formatNumber(items.length, locale)}</b>
               </button>
               {verdicts.map((v) => (
@@ -176,16 +212,35 @@ export function Results({ state, view, onView, queue, settings }: Props) {
                   {t.verdict[v]} <b>{formatNumber(counts[v], locale)}</b>
                 </button>
               ))}
+              {setCount > 0 && (
+                <button type="button" className="chip" aria-pressed={setsOnly} onClick={() => onView({ ...view, setsOnly: !setsOnly })}>
+                  {t.set.filter} <b>{formatNumber(setCount, locale)}</b>
+                </button>
+              )}
             </div>
           </section>
 
           <div className="toolbar">
+            {(categories.some((c) => c.key !== 'none') || category !== 'all') && (
+              <label className="field toolbar-category">
+                <span>{t.category.label}</span>
+                <select value={category} onChange={(e) => onView({ ...view, category: e.target.value as ListView['category'] })}>
+                  <option value="all">{t.category.all}</option>
+                  {categories.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {categoryName(c.key)} ({formatNumber(c.items.length, locale)})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label className="field">
               <span>{t.results.sortLabel}</span>
               <select value={view.sort} onChange={(e) => onView({ ...view, sort: e.target.value as SortKey })}>
                 <option value="newest">{t.results.sortNewest}</option>
                 <option value="price-desc">{t.results.sortPriceDesc}</option>
                 <option value="price-asc">{t.results.sortPriceAsc}</option>
+                <option value="category">{t.category.sort}</option>
               </select>
             </label>
             <label className="field">
@@ -197,6 +252,8 @@ export function Results({ state, view, onView, queue, settings }: Props) {
             </a>
           </div>
 
+          <AssignCategories open={uncategorised} reload={reload} />
+
           {items.length > 1 && !picked && (
             <button type="button" className="button merge-start" onClick={() => setPicked([])}>
               {t.results.mergeStart}
@@ -204,11 +261,34 @@ export function Results({ state, view, onView, queue, settings }: Props) {
           )}
           {picked && <p>{t.results.mergeHint}</p>}
 
+          {shown.length < items.length && shown.length > 0 && <p className="muted">{t.category.filtered(shown.length, items.length)}</p>}
+
           {shown.length === 0 ? (
             <p className="empty muted">{t.results.noMatch}</p>
+          ) : grouped ? (
+            groups.map((group, index) => {
+              // Cards of this group that still fit on the page.
+              const before = groups.slice(0, index).reduce((n, g) => n + g.items.length, 0);
+              const visible = group.items.slice(0, Math.max(0, view.limit - before));
+              if (visible.length === 0) return null;
+              const title = categoryName(group.key);
+              return (
+                <section key={group.key} className="category-group">
+                  <header className="category-head">
+                    <h2>
+                      {title} <span className="muted">({formatNumber(group.items.length, locale)})</span>
+                    </h2>
+                    {group.sum > 0 && <span className="muted">{t.category.sum(formatPrice(group.sum, locale))}</span>}
+                  </header>
+                  <ul className="cards" aria-label={title}>
+                    {visible.map(card)}
+                  </ul>
+                </section>
+              );
+            })
           ) : (
             <ul className="cards">
-              {groupByPhoto(shown).map((entry) => {
+              {(page.entries as (Item | PhotoGroup)[]).map((entry) => {
                 if (!('items' in entry)) return card(entry);
                 // The cut-out comes first, the shared overview second.
                 const overview = entry.items.find((i) => i.photos.length > 1)?.photos[1];
@@ -226,6 +306,12 @@ export function Results({ state, view, onView, queue, settings }: Props) {
                 );
               })}
             </ul>
+          )}
+
+          {page.count < shown.length && (
+            <button type="button" className="button button-big show-more" onClick={() => update({ ...view, limit: view.limit + PAGE })}>
+              {t.category.more(shown.length - page.count)}
+            </button>
           )}
 
           {picked && (

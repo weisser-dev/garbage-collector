@@ -3,7 +3,7 @@ import type { JsonSchema } from '../skill.js';
 
 /** One structured question to a model, with or without a photo. */
 export interface JsonRequest {
-  task: 'identify' | 'grouping' | 'objects' | 'listing' | 'relevance';
+  task: 'identify' | 'grouping' | 'objects' | 'look' | 'listing' | 'relevance' | 'categories';
   /** Trusted instructions. */
   system: string;
   /** User turn. May contain untrusted text (listing titles), clearly marked as data. */
@@ -24,6 +24,6 @@ export interface Provider {
   availability(settings: Settings): Promise<Pick<ProviderInfo, 'available' | 'detail'>>;
   /** Returns the parsed but not yet validated JSON answer. */
   runJson(req: JsonRequest): Promise<unknown>;
-  /** Changes a photo according to the prompt. Only providers that really can do it have this method. */
-  editImage?(req: { image: Buffer; prompt: string; signal: AbortSignal; timeoutMs: number }): Promise<Buffer>;
+  /** Makes one picture from the given ones according to the prompt. Only providers that really can do it have this method. */
+  editImage?(req: { images: Buffer[]; prompt: string; signal: AbortSignal; timeoutMs: number }): Promise<Buffer>;
 }

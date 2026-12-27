@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  Comparable, Identification, Item, ItemEvent, ItemPatch, ItemStatus, Photo, ProcessBatchRequest, Settings,
+  Comparable, Identification, Item, ItemEvent, ItemPatch, ItemStatus, Photo, ProcessBatchRequest, Settings, SourceResult,
 } from '@gc/shared';
 import type { ItemRecord, Store } from './db.js';
 import { AppError, errorMessage } from './errors.js';
 import { groupInChunks, type UnitGroup } from './grouping.js';
-import { acceptEdited, enhanceBasic, type ImageStore, MAX_MODEL_PHOTOS } from './images.js';
+import { acceptEdited, enhanceBasic, type ImageStore, lookImages, MAX_MODEL_PHOTOS } from './images.js';
 import { finishListing } from './listing.js';
-import { combineFocus, type Find, type FocusHint, type FoundObject, type FoundObjects } from './objects.js';
+import { pieceQueries, setPieces, type Wanted, wantedOffer, wrongQuantity } from './lots.js';
+import { combineFocus, type Find, type FocusHint, type FoundObject, type FoundObjects, type SecondLook } from './objects.js';
 import type { Providers } from './providers/index.js';
 import type { SettingsStore } from './settings.js';
 import type { PriceSource } from './sources/types.js';
@@ -46,23 +47,31 @@ interface Deps {
   store: Store;
   settings: SettingsStore;
   images: ImageStore;
-  providers: Pick<Providers, 'identify' | 'judgeRelevance' | 'group' | 'findObjects' | 'writeListing' | 'editImage'>;
+  providers: Pick<Providers, 'identify' | 'judgeRelevance' | 'group' | 'findObjects' | 'writeListing' | 'editImage' | 'drawSalesPicture' | 'lookAgain' | 'assignCategories'>;
   sources: PriceSource[];
   concurrency: number;
   emit: (event: ItemEvent) => void;
   log?: (message: string, err: unknown) => void;
 }
 
-type Step = 'find' | 'identify' | 'pricing';
+/** pieces: only the offers for one piece of a set are looked up again, the price of the set stays. */
+type Step = 'find' | 'identify' | 'pricing' | 'pieces';
 
 /** Code of items the finder saw but could not recognise. */
 export const NEEDS_CLOSEUP = 'needs_closeup';
+const NEEDS_CLOSEUP_ERROR = { code: NEEDS_CLOSEUP, message: 'Not recognisable in the overview photo; take a photo of this object alone' };
+const COMPLETED_NOTE = 'Title completed from a partly covered spine - check it';
+/** Each one costs minutes and quota, so a list of failed attempts has to be tidied up at some point. */
+export const MAX_SALES_IMAGES = 6;
+const CATEGORY_CHUNK = 40;
+const CATEGORY_CALLS = 3;
 
 /**
  * waiting -> (grouping ->) queued -> identifying -> pricing -> done | error
  *
  * "grouping" covers two steps: sorting the photos of a batch into items, then looking for several objects in items
- * with one photo. An item with several objects is replaced by one item per object.
+ * with one photo. An item with several objects is replaced by one item per object. An object that could not be
+ * recognised there gets a second look as the first part of "identifying" (ItemRecord.look).
  *
  * The status in SQLite is the queue: on start, every unfinished item is put back into the step it was in, and
  * batches that were being grouped are grouped again. "waiting" items stay until their batch is processed.
@@ -86,6 +95,7 @@ export class Pipeline {
 
   resume(): void {
     for (const { item } of this.deps.store.listByStatus(['queued', 'identifying', 'pricing'])) {
+      // A lookup for pieces only is repeated as a full one, which the cache makes cheap.
       this.start(item.id, item.status === 'pricing' && item.identification ? 'pricing' : 'identify');
     }
     const sorting = new Map<string, { ids: string[]; findObjects: boolean }>();
@@ -174,7 +184,7 @@ export class Pipeline {
    *
    * The focus stays with the original, even if its cut-out is moved: the overview alone still needs it. The new item
    * gets none. Exception: when several found objects were merged, each one leaves together with its cut-out, so that
-   * splitting undoes the merge.
+   * splitting undoes the merge. Sales pictures stay with the original as well.
    */
   split(id: string, photoIds: string[]): Item[] {
     const { item, finds = [] } = this.editable(id);
@@ -219,7 +229,14 @@ export class Pipeline {
   retry(id: string): Item {
     this.editable(id);
     this.cancel(id);
-    const record = this.write(id, (r) => reset(r, 'queued'));
+    const record = this.write(id, (r) => {
+      const unread = r.item.error?.code === NEEDS_CLOSEUP && (r.finds?.length ?? 0) > 0;
+      const { look } = r;
+      reset(r, 'queued');
+      if (unread) r.look = 'again';
+      else if (look) r.look = look;
+      if (look === 'completed') r.item.groupingNote = COMPLETED_NOTE; // the label is still the completed one
+    });
     this.start(id, 'identify');
     return record.item;
   }
@@ -230,15 +247,26 @@ export class Pipeline {
     if (!record) throw notFound();
     this.deps.store.delete(id);
     this.deps.emit({ type: 'deleted', id });
-    await this.deps.images.remove(record.item.photos);
+    await this.deps.images.removeAll(record.item);
   }
 
   patch(id: string, patch: ItemPatch): Item {
     const current = this.editable(id);
     const correction = patch.identification;
     // New search terms, or a manual identification where there is none yet, start a new price lookup.
-    const lookup = correction !== undefined && (correction.searchQueries !== undefined || !current.item.identification);
-    const identification = correction && mergeIdentification(current.item.identification, correction);
+    const known = current.item.identification;
+    const identification = correction && mergeIdentification(known, correction);
+    const pieceLookup =
+      identification !== undefined &&
+      pieceQueries(identification).length > 0 &&
+      String(pieceQueries(identification)) !== String(pieceQueries(known));
+    const lookup =
+      identification !== undefined &&
+      (correction!.searchQueries !== undefined ||
+        !known ||
+        // From set to single or back: the offers were judged against the wrong quantity. Usually served by the cache.
+        wantedOffer(identification, current.item.focus).offer !== wantedOffer(known, current.item.focus).offer ||
+        (pieceLookup && current.item.status !== 'done'));
 
     // Check everything first, so that a bad request changes nothing.
     const checks = (identification ?? current.item.identification)?.checks ?? [];
@@ -253,15 +281,20 @@ export class Pipeline {
       photos !== undefined &&
       current.item.status !== 'waiting' &&
       sentPhotos(photos) !== sentPhotos(current.item.photos);
-    if (lookup || reidentify) this.cancel(id);
+    const piecesOnly = pieceLookup && !lookup && !reidentify;
+    if (lookup || reidentify || piecesOnly) this.cancel(id);
 
     const record = this.write(id, (r) => {
       if (photos) Object.assign(r.item, cover(photos));
-      if (identification) r.item.identification = identification;
+      if (identification) {
+        r.item.identification = identification;
+        if (lookDue(r)) delete r.look; // named by the user
+      }
       if (patch.manual) r.item.manual = patch.manual;
       if (patch.checkAnswers) r.item.checkAnswers = { ...r.item.checkAnswers, ...patch.checkAnswers };
       if (patch.listing) r.item.listing = { ...r.item.listing!, ...patch.listing, edited: true };
-      for (const { url, relevant } of patch.comparableOverrides ?? []) r.overrides[url] = relevant;
+      for (const { url, relevant } of patch.comparableOverrides ?? []) override(r, url, relevant);
+      if (lookup || pieceLookup || pieceQueries(r.item.identification).length === 0) dropPieces(r);
       if (lookup) {
         r.item.status = 'pricing';
         r.item.sources = [];
@@ -272,10 +305,12 @@ export class Pipeline {
         reset(r, 'queued');
       } else if (r.item.status === 'done' || patch.manual?.length) {
         revalue(r, this.deps.settings.get());
+        if (piecesOnly) r.item.status = 'pricing';
       }
     });
     if (lookup) this.start(id, 'pricing');
     else if (reidentify) this.start(id, 'identify');
+    else if (piecesOnly) this.start(id, 'pieces');
     return record.item;
   }
 
@@ -327,7 +362,7 @@ export class Pipeline {
       const enhanced =
         method === 'basic'
           ? await enhanceBasic(original)
-          : await acceptEdited(original, await providers.editImage('codex-cli', original, settings.get(), this.stopSignal.signal));
+          : await acceptEdited(original, await providers.editImage('codex-cli', await images.readForModel(find()), settings.get(), this.stopSignal.signal));
       const url = await images.saveEnhanced(find(), enhanced);
       let previous: string | undefined;
       try {
@@ -345,6 +380,87 @@ export class Pipeline {
         throw err;
       }
     });
+  }
+
+  /**
+   * Gives a fixed category to items that have none, because an older version identified them or the user named them by
+   * hand. Returns how many got one. A failed call leaves its items as they are for the next time; only when nothing
+   * worked at all, the error is reported.
+   */
+  assignCategories(): Promise<number> {
+    return this.once('categories', async () => {
+      const { providers, settings, store, log } = this.deps;
+      const open = store.list().flatMap(({ item }) =>
+        item.identification && !item.identification.categoryId ? [{ id: item.id, identification: item.identification }] : [],
+      );
+      const chunks = Array.from({ length: Math.ceil(open.length / CATEGORY_CHUNK) }, (_, i) =>
+        open.slice(i * CATEGORY_CHUNK, (i + 1) * CATEGORY_CHUNK),
+      );
+      let assigned = 0;
+      let failure: unknown;
+      const worker = async () => {
+        for (let chunk = chunks.shift(); chunk; chunk = chunks.shift()) {
+          try {
+            const answer = await providers.assignCategories(chunk.map((o) => o.identification), settings.get(), this.stopSignal.signal);
+            for (const [index, categoryId] of answer) {
+              const { id, identification } = chunk[index]!;
+              const now = store.get(id)?.item.identification;
+              // Renamed, retried or deleted meanwhile: the answer may no longer fit.
+              if (!now || now.categoryId || now.name !== identification.name) continue;
+              this.write(id, (r) => {
+                r.item.identification!.categoryId = categoryId;
+              });
+              assigned++;
+            }
+          } catch (err) {
+            this.stopSignal.signal.throwIfAborted();
+            log?.('Some items could not be sorted into categories', err);
+            failure ??= err;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: CATEGORY_CALLS }, worker));
+      if (assigned === 0 && failure) throw failure;
+      return assigned;
+    });
+  }
+
+  /** A new picture drawn from the photos. It is added to the ones that are there, the photos are not touched. */
+  drawSalesImage(id: string): Promise<Item> {
+    return this.once(`sales:${id}`, async () => {
+      const { images, providers, settings } = this.deps;
+      const record = this.editable(id);
+      const { identification, photos } = record.item;
+      if (!identification) throw new AppError('item_not_ready', 'The item has to be identified first', 409);
+      const assertRoom = (item: Item) => {
+        if ((item.salesImages?.length ?? 0) < MAX_SALES_IMAGES) return;
+        throw new AppError('too_many_sales_images', `An item can have ${MAX_SALES_IMAGES} generated pictures; delete one first`, 409);
+      };
+      assertRoom(record.item);
+      const { image, generatedBy } = await providers.drawSalesPicture(
+        await images.forModel(photos), identification, settings.get(), this.stopSignal.signal, focusHint(record),
+      );
+      const files = await images.saveSalesImage(image);
+      try {
+        return this.write(id, (r) => {
+          assertRoom(r.item);
+          (r.item.salesImages ??= []).push({ ...files, generatedBy, createdAt: new Date().toISOString() });
+        }).item;
+      } catch (err) {
+        await images.removeSalesImages([files]); // the item was deleted, merged or replaced meanwhile
+        throw err;
+      }
+    });
+  }
+
+  async deleteSalesImage(id: string, imageId: string): Promise<Item> {
+    const image = this.deps.store.get(id)?.item.salesImages?.find((s) => s.id === imageId);
+    if (!image) throw new AppError('not_found', 'Picture not found', 404);
+    const { item } = this.write(id, (r) => {
+      r.item.salesImages = r.item.salesImages!.filter((s) => s.id !== imageId);
+    });
+    await this.deps.images.removeSalesImages([image]);
+    return item;
   }
 
   /** Keys start with the kind of job, so one key always stands for one type of result. */
@@ -428,9 +544,11 @@ export class Pipeline {
     });
     for (const r of others) this.deps.emit({ type: 'deleted', id: r.item.id });
     this.deps.emit({ type: 'item', item: merged.item });
-    if (dropped.length > 0) {
-      this.deps.images.remove(dropped).catch((err: unknown) => this.deps.log?.('Files could not be deleted', err));
-    }
+    // Sales pictures stay with the item they were drawn for; those of the items that disappear go with them.
+    const { images } = this.deps;
+    Promise.all([images.remove(dropped), ...others.map((r) => images.removeSalesImages(r.item.salesImages))]).catch(
+      (err: unknown) => this.deps.log?.('Files could not be deleted', err),
+    );
     if (status === 'queued') this.start(first.item.id, 'identify');
     return merged.item;
   }
@@ -493,13 +611,13 @@ export class Pipeline {
 
   /**
    * Asks the model and, if there is more than one object, replaces the item by one item per object. Returns undefined
-   * when there is nothing to replace. What was known about the item (prices, listing) described the photo as one
+   * when there is nothing to replace. What was known about the item (prices, listing, sales pictures) described the photo as one
    * thing and goes with it.
    */
   private async replaceByObjects(id: string, run: AbortController): Promise<Item[] | undefined> {
     const { images, providers, settings, store } = this.deps;
     const photo = store.get(id)!.item.photos[0]!;
-    const found = await providers.findObjects(await images.read(photo), settings.get(), run.signal);
+    const found = await providers.findObjects(await images.readForModel(photo), settings.get(), run.signal);
     this.assertCurrent(id, run);
     if (found.objects.length < 2) return undefined;
 
@@ -535,7 +653,7 @@ export class Pipeline {
       this.deps.emit({ type: 'item', item });
       if (item.status === 'queued') this.start(item.id, 'identify');
     }
-    await images.remove(old.photos).catch((err: unknown) => this.deps.log?.('Files could not be deleted', err));
+    await images.removeAll(old).catch((err: unknown) => this.deps.log?.('Files could not be deleted', err));
     return records.map((r) => r.item);
   }
 
@@ -567,13 +685,13 @@ export class Pipeline {
   }
 
   private schedule(id: string, step: Step, run: AbortController): void {
-    const pool = step === 'pricing' ? this.pricingPool : this.identifyPool;
+    const pool = step === 'pricing' || step === 'pieces' ? this.pricingPool : this.identifyPool;
     pool.add(async () => {
       if (!this.isCurrent(id, run)) return;
       try {
         if (step === 'find') await this.find(id, run);
         else if (step === 'identify') await this.identify(id, run);
-        else await this.price(id, run);
+        else await this.price(id, run, step === 'pieces');
       } catch (err) {
         if (!this.isCurrent(id, run)) return;
         if (!(err instanceof AppError)) this.deps.log?.(`Item ${id} failed`, err);
@@ -595,6 +713,7 @@ export class Pipeline {
 
   private async identify(id: string, run: AbortController): Promise<void> {
     this.setStatus(id, 'identifying');
+    if (lookDue(this.deps.store.get(id)!) && !(await this.lookAgain(id, run))) return;
     const record = this.deps.store.get(id)!;
     const { photos } = record.item;
     const images = await this.deps.images.forModel(photos);
@@ -614,40 +733,125 @@ export class Pipeline {
     this.schedule(id, 'pricing', run);
   }
 
-  private async price(id: string, run: AbortController): Promise<void> {
+  /**
+   * Second look at an object the finder could not recognise. Returns true when the item can be identified now.
+   * Otherwise it is finished: it asks for a close-up again, or it is gone, because it was no object at all.
+   */
+  private async lookAgain(id: string, run: AbortController): Promise<boolean> {
+    const { images, providers, settings, store } = this.deps;
+    const record = store.get(id)!;
+    const find = record.finds?.[0];
+    const overview = record.item.photos.find((p) => p.id === find?.overviewId);
+    let result: SecondLook | undefined;
+    let note: string | undefined;
+    // Without a box there is nothing to enlarge, and the finder has seen the whole photo already.
+    if (find?.focus.box && overview) {
+      try {
+        const views = await lookImages(await images.read(overview), find.focus.box);
+        this.assertCurrent(id, run);
+        result = await providers.lookAgain(views, find.focus, settings.get(), run.signal);
+      } catch (err) {
+        if (!this.isCurrent(id, run)) return false;
+        if (!(err instanceof AppError)) this.deps.log?.(`Second look at item ${id} failed`, err);
+        note = `The second look at this object failed, retry it later: ${err instanceof AppError ? err.message : 'unexpected error'}`;
+      }
+      if (!this.isCurrent(id, run)) return false;
+    }
+
+    const notForSale = result?.outcome === 'not_for_sale';
+    // Only what was just found may vanish by itself, and never the last item that still has the photo.
+    if (notForSale && record.look === 'first' && this.hasSiblings(record.item)) {
+      await this.delete(id);
+      return false;
+    }
+    if (notForSale) note = 'Probably nothing to sell; delete this item if you agree';
+
+    const named = result?.outcome === 'readable' || result?.outcome === 'completed' ? result : undefined;
+    if (!named) this.runs.delete(id);
+    this.write(id, (r) => {
+      if (result && !notForSale && result.label && r.finds?.[0]) {
+        const [first, ...others] = r.finds;
+        setFinds(r, [{ ...first, focus: { ...first.focus, label: result.label } }, ...others]);
+      }
+      if (named) {
+        r.look = named.outcome as 'readable' | 'completed';
+        if (named.outcome === 'completed') note = COMPLETED_NOTE;
+      } else {
+        delete r.look;
+        r.item.status = 'error';
+        r.item.error = NEEDS_CLOSEUP_ERROR;
+      }
+      if (note) r.item.groupingNote = [r.item.groupingNote, note].filter(Boolean).join(' ');
+    });
+    return named !== undefined;
+  }
+
+  /** Whether another item out of the same overview photo exists, which keeps a copy of it. */
+  private hasSiblings({ id, batchId, focus }: Item): boolean {
+    return this.deps.store.list(batchId).some(({ item }) => item.id !== id && item.focus?.groupId === focus?.groupId);
+  }
+
+  /**
+   * Looks up offers for the item and, for a set with queries for one piece, offers for a single piece as well. Both go
+   * through the same sources with their pauses and cache; a single item causes no additional request.
+   */
+  private async price(id: string, run: AbortController, piecesOnly: boolean): Promise<void> {
     const { identification, focus } = this.deps.store.get(id)?.item ?? {};
     if (!identification) throw new AppError('internal', 'Item has no identification');
-    const settings = this.deps.settings.get();
 
-    const sources = await Promise.all(
-      this.deps.sources.map((s) => s.search(identification.searchQueries, settings, run.signal)),
-    );
+    const main = piecesOnly
+      ? undefined
+      : await this.lookup(identification, identification.searchQueries, wantedOffer(identification, focus), run);
+    if (!this.isCurrent(id, run)) return;
+    const [query, ...more] = pieceQueries(identification);
+    const piece =
+      query === undefined
+        ? undefined
+        : await this.lookup(
+            identification, [query, ...more], { offer: 'piece', ofSetOf: setPieces(identification)!, query }, run,
+          );
     if (!this.isCurrent(id, run)) return;
 
-    let aiExcluded: ItemRecord['aiExcluded'] = {};
+    this.runs.delete(id);
+    this.write(id, (r) => {
+      if (main) {
+        r.item.sources = main.sources;
+        r.aiExcluded = main.excluded;
+      }
+      dropPieces(r);
+      if (piece) {
+        r.item.pieceSources = piece.sources;
+        r.pieceExcluded = piece.excluded;
+      }
+      r.item.status = 'done';
+      revalue(r, this.deps.settings.get());
+    });
+  }
+
+  /** One round through all sources, and which of the offers are not what is wanted. Throws only when aborted. */
+  private async lookup(
+    identification: Identification, queries: string[], wanted: Wanted, run: AbortController,
+  ): Promise<{ sources: SourceResult[]; excluded: ItemRecord['aiExcluded'] }> {
+    const settings = this.deps.settings.get();
+    const sources = await Promise.all(this.deps.sources.map((s) => s.search(queries, settings, run.signal)));
+    run.signal.throwIfAborted();
+
     const comparables: Comparable[] = sources.flatMap((s) => s.comparables);
+    let excluded: ItemRecord['aiExcluded'] = {};
     if (settings.filterOutliers && comparables.length > 0) {
       try {
-        aiExcluded = await this.deps.providers.judgeRelevance(
-          identification, comparables, settings, run.signal, focus?.pieces,
-        );
+        excluded = await this.deps.providers.judgeRelevance(identification, comparables, settings, run.signal, wanted);
       } catch (err) {
-        if (!this.isCurrent(id, run)) return;
+        run.signal.throwIfAborted();
         // Prices without the check are still useful; say so instead of failing the item.
         for (const s of sources) {
           if (s.comparables.length > 0) s.message = `Listings were not checked for relevance: ${errorMessage(err)}`;
         }
       }
-      if (!this.isCurrent(id, run)) return;
     }
-
-    this.runs.delete(id);
-    this.write(id, (r) => {
-      r.item.sources = sources;
-      r.aiExcluded = aiExcluded;
-      r.item.status = 'done';
-      revalue(r, this.deps.settings.get());
-    });
+    // Last, so that it wins: one broken cup must not become the "defective" price of the set either.
+    for (const c of comparables) if (wrongQuantity(c.title, wanted)) excluded[c.url] = 'different-item';
+    return { sources, excluded };
   }
 
   private setStatus(id: string, status: ItemStatus): void {
@@ -685,11 +889,13 @@ function cover(photos: Photo[]): Pick<Item, 'photos' | 'originalName' | 'imageUr
 /** Which photos the identification model gets, regardless of their order. */
 const sentPhotos = (photos: Photo[]) => photos.slice(0, MAX_MODEL_PHOTOS).map((p) => p.id).sort().join();
 
-function focusHint({ item, finds = [] }: ItemRecord): FocusHint | undefined {
+const lookDue = (r: ItemRecord) => r.look === 'first' || r.look === 'again';
+
+function focusHint({ item, finds = [], look }: ItemRecord): FocusHint | undefined {
   if (!item.focus) return undefined;
   const overviewIds = new Set(finds.map((f) => f.overviewId));
   const overviews = item.photos.slice(0, MAX_MODEL_PHOTOS).flatMap((p, i) => (overviewIds.has(p.id) ? [i + 1] : []));
-  return { focus: item.focus, overviews };
+  return { focus: item.focus, overviews, ...((look === 'readable' || look === 'completed') && { look }) };
 }
 
 function setFinds(r: ItemRecord, finds: Find[]): void {
@@ -730,18 +936,21 @@ function reorder(photos: Photo[], order: string[]): Photo[] {
 
 /**
  * Back to the start. What the user entered stays: manual prices, decisions about comparables, answers to checks and
- * a listing edited by hand. The focus stays too, it says which object the photos are about.
+ * a listing edited by hand. The focus stays too, it says which object the photos are about, and so do generated sales
+ * pictures: they took minutes, and the user can delete them.
  */
 function reset(r: ItemRecord, status: 'waiting' | 'queued'): void {
   r.item.status = status;
   r.item.sources = [];
   r.aiExcluded = {};
+  dropPieces(r);
   delete r.item.identification;
   delete r.item.identifiedBy;
   delete r.item.valuation;
   delete r.item.error;
   delete r.item.groupingNote;
   delete r.grouping;
+  delete r.look;
   if (!r.item.listing?.edited) delete r.item.listing;
 }
 
@@ -771,7 +980,7 @@ function objectRecords(old: Item, parts: ObjectPhotos[], found: FoundObjects, st
       batchId: old.batchId,
       createdAt: old.createdAt, // stays where the photo was in the list
       updatedAt: now,
-      status: object.clear ? status : 'error',
+      status,
       ...cover(photos),
       focus: finds[0]!.focus,
       ...(last && found.truncated && {
@@ -780,18 +989,43 @@ function objectRecords(old: Item, parts: ObjectPhotos[], found: FoundObjects, st
       checkAnswers: {},
       sources: [],
       manual: [],
-      ...(!object.clear && {
-        error: { code: NEEDS_CLOSEUP, message: 'Not recognisable in the overview photo; take a photo of this object alone' },
-      }),
     };
-    return { item, aiExcluded: {}, overrides: {}, finds };
+    return { item, aiExcluded: {}, overrides: {}, finds, ...(!object.clear && { look: 'first' as const }) };
   });
 }
 
 const notFound = () => new AppError('not_found', 'Item not found', 404);
 
+function dropPieces(r: ItemRecord): void {
+  delete r.item.pieceSources;
+  delete r.pieceExcluded;
+}
+
+/**
+ * Stores a decision of the user about one offer. The request names only the url, but the searches for the set and for
+ * one piece can both have found it. Then the decision goes to the list where it changes something, and taking a
+ * decision back goes to the list where it was made. Otherwise a set would end up among the single pieces.
+ */
+function override(r: ItemRecord, url: string, relevant: boolean): void {
+  const pieceOverrides = (r.pieceOverrides ??= {});
+  const lists = [
+    { offers: r.item.sources, decisions: r.overrides },
+    { offers: r.item.pieceSources ?? [], decisions: pieceOverrides },
+  ].flatMap(({ offers, decisions }) => {
+    const offer = offers.flatMap((s) => s.comparables).find((c) => c.url === url);
+    return offer ? [{ changes: offer.relevant !== relevant, decisions }] : [];
+  });
+  if (lists.length === 0) r.overrides[url] = relevant; // decided before the lookup is back
+  const changing = lists.filter((l) => l.changes);
+  const decidedBefore = changing.filter((l) => l.decisions[url] === !relevant);
+  const targets = [decidedBefore, changing, lists].find((l) => l.length > 0) ?? [];
+  for (const { decisions } of targets) decisions[url] = relevant;
+}
+
 function revalue(record: ItemRecord, settings: Settings): void {
-  const { sources, valuation } = evaluate({
+  const pieces = setPieces(record.item.identification) ?? 1;
+  const { pieceSources: offers } = record.item;
+  const { sources, pieceSources, valuation } = evaluate({
     sources: record.item.sources,
     manual: record.item.manual,
     aiExcluded: record.aiExcluded,
@@ -799,9 +1033,13 @@ function revalue(record: ItemRecord, settings: Settings): void {
     confidence: record.item.identification?.confidence,
     checks: record.item.identification?.checks,
     checkAnswers: record.item.checkAnswers,
+    ...(offers && pieces > 1 && {
+      set: { pieces, pieceSources: offers, aiExcluded: record.pieceExcluded ?? {}, overrides: record.pieceOverrides ?? {} },
+    }),
     settings,
   });
   record.item.sources = sources;
+  if (pieceSources) record.item.pieceSources = pieceSources;
   record.item.valuation = valuation;
 }
 
@@ -811,6 +1049,10 @@ function mergeIdentification(current: Identification | undefined, patch: Partial
     // An empty string clears an optional field.
     if (!merged.brand) delete merged.brand;
     if (!merged.model) delete merged.model;
+    if (patch.kind === 'single') {
+      merged.pieces = 1;
+      delete merged.pieceSearchQueries;
+    }
     return merged;
   }
   if (!patch.name) throw new AppError('name_required', 'This item has no identification yet; a name is needed', 409);

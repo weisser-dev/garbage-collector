@@ -72,6 +72,11 @@ export const api = {
   writeListing: (id: string, body: ListingRequest) => request<Item>(`${item(id)}/listing`, 'POST', body),
   enhancePhoto: (id: string, photoId: string, body: EnhanceRequest) =>
     request<Item>(`${item(id)}/photos/${encodeURIComponent(photoId)}/enhance`, 'POST', body),
+  /** An image model draws one sales picture; can take up to five minutes. */
+  createSalesImage: (id: string) => request<Item>(`${item(id)}/sales-image`, 'POST'),
+  deleteSalesImage: (id: string, imageId: string) => request<Item>(`${item(id)}/sales-image/${encodeURIComponent(imageId)}`, 'DELETE'),
+  /** Gives items stored by older versions a category; can take a while. */
+  assignCategories: () => request<{ assigned: number }>('/api/categories/assign', 'POST'),
   settings: () => request<Settings>('/api/settings'),
   saveSettings: (settings: Partial<Settings>) => request<Settings>('/api/settings', 'PUT', settings),
   providers: () => request<ProviderInfo[]>('/api/providers'),

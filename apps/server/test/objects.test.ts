@@ -115,6 +115,7 @@ const shelf = raw(
   object('Buch, Titel nicht lesbar', { clear: false, box: box(0.8, 0.2, 0.9, 0.8) }), object('Vase', { box: null }),
 );
 const process = { grouping: 'separate' };
+const UNREAD = 'Buch, roter Rücken, Titel nicht lesbar'; // what the mock says at the second look
 const labels = (items: Item[]) => items.map((i) => i.focus?.label);
 
 it('replaces a photo of several objects by one item each', async () => {
@@ -123,7 +124,7 @@ it('replaces a photo of several objects by one item each', async () => {
   expect((await t.post('/api/batches/b/process', process)).json<Item[]>().map((i) => i.status)).toEqual(['grouping']);
   await vi.waitFor(async () => expect(await t.list()).toHaveLength(4), 5000);
   const items = await t.settled();
-  expect(labels(items)).toEqual(['Buch: A', '6 Becher', 'Buch, Titel nicht lesbar', 'Vase']);
+  expect(labels(items)).toEqual(['Buch: A', '6 Becher', UNREAD, 'Vase']);
   expect(items.map((i) => i.status)).toEqual(['done', 'done', 'error', 'done']);
   expect(new Set(items.map((i) => i.focus!.groupId)).size).toBe(1);
   expect(items[1]).toMatchObject({
@@ -137,7 +138,7 @@ it('replaces a photo of several objects by one item each', async () => {
 
   expect(items[2]).toMatchObject({ error: { code: 'needs_closeup' }, sources: [] });
   expect(items[2]!.identification).toBeUndefined();
-  expect(t.search).toHaveBeenCalledTimes(3);
+  expect(t.search).toHaveBeenCalledTimes(4); // three objects, and one cup of the six
   expect(t.asked.map((r) => [r.task, r.images!.length])).toEqual([['objects', 1]]);
   expect(t.asked[0]!.prompt).toContain('at most 30');
 
@@ -276,10 +277,10 @@ it('continues a search after a restart', async () => {
 it('tells the appraiser and the listing writer which object is meant, also on retry', async () => {
   const requests: JsonRequest[] = [];
   const identification = {
-    name: 'Buch A', brand: null, model: null, category: 'Bücher', condition: 'used', conditionNotes: { de: 'x', en: 'x' },
-    summary: { de: 'x', en: 'x' }, searchQueries: ['a'], confidence: 0.95, checks: [],
+    name: 'Buch A', brand: null, model: null, category: 'Bücher', categoryId: 'books', condition: 'used', conditionNotes: { de: 'x', en: 'x' },
+    summary: { de: 'x', en: 'x' }, searchQueries: ['a'], confidence: 0.95, checks: [], kind: 'single', pieces: 1, pieceSearchQueries: [],
   };
-  const answers = { objects: shelf, identify: identification, listing: { title: 'Buch', description: 'Buch.' } } as Record<string, object>;
+  const answers = { objects: shelf, look: { fragments: [], outcome: 'unreadable', label: 'Buch' }, identify: identification, listing: { title: 'Buch', description: 'Buch.' } } as Record<string, object>;
   const own = { provider: 'ollama' };
   const t = await start(async (req) => { requests.push(req); return answers[req.task]; }, undefined, { identify: own, text: own });
   await t.upload(['a.jpg']);
@@ -296,9 +297,12 @@ it('tells the appraiser and the listing writer which object is meant, also on re
   expect(again).toMatchObject({ status: 'queued', focus: book!.focus });
   await t.settled();
   expect(asked('Buch: A')).toHaveLength(2);
-  // The user can have an unclear object appraised anyway.
+  // A retry looks again at an unclear object; naming it by hand always works.
   await t.post(`/api/items/${unclear!.id}/retry`);
-  expect((await t.settled())[2]).toMatchObject({ status: 'done', focus: unclear!.focus });
+  expect((await t.settled())[2]).toMatchObject({ status: 'error', error: { code: 'needs_closeup' } });
+  expect(requests.filter((r) => r.task === 'look')).toHaveLength(0); // that is the mock's job here
+  await t.app.inject({ method: 'PATCH', url: `/api/items/${unclear!.id}`, payload: { identification: { name: 'Buch B' } } });
+  expect((await t.settled())[2]).toMatchObject({ status: 'done', identification: { name: 'Buch B' } });
 
   await t.post(`/api/items/${vase!.id}/listing`);
   expect(JSON.parse(requests.at(-1)!.prompt).oneOfSeveralInPhoto).toEqual({ label: 'Vase', pieces: 1 });

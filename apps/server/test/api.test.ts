@@ -71,7 +71,7 @@ it('takes photos from upload to a valued item', async () => {
   const image = await app.inject(item.imageUrl);
   expect(image.headers['content-type']).toBe('image/jpeg');
   const meta = await sharp(image.rawPayload).metadata();
-  expect([meta.width, meta.exif]).toEqual([2000, undefined]);
+  expect([meta.width, meta.exif]).toEqual([3000, undefined]); // up to 4000 px are kept
   expect((await sharp((await app.inject(item.thumbUrl)).rawPayload).metadata()).width).toBe(400);
   expect(readdirSync(join(dataDir, 'uploads')).every((f) => /^[0-9a-f-]{36}(_thumb)?\.jpg$/.test(f))).toBe(true);
   expect((await app.inject('/media/..%2Fgarbage-collector.sqlite')).statusCode).toBe(404);
