@@ -110,8 +110,22 @@ export async function buildApp(config: Config, deps: AppDeps = {}): Promise<Fast
 
   // There is no login, so at least keep other websites from changing data through the user's browser.
   app.addHook('onRequest', async (req) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers['sec-fetch-site'] === 'cross-site') {
+    if (req.method === 'GET' || req.method === 'HEAD') return;
+    if (req.headers['sec-fetch-site'] === 'cross-site') {
       throw new AppError('cross_site', 'Cross-site requests are not allowed', 403);
+    }
+    // Browsers without Sec-Fetch-Site still send Origin on writes; it must name the host that was asked.
+    const origin = req.headers.origin;
+    if (origin && origin !== 'null') {
+      let originHost = '';
+      try {
+        originHost = new URL(origin).host;
+      } catch {
+        // not a URL: treated as foreign
+      }
+      if (originHost !== req.headers.host) {
+        throw new AppError('cross_site', 'Cross-site requests are not allowed', 403);
+      }
     }
   });
 
