@@ -12,5 +12,6 @@
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "start": "npm run start -w @gc/server"
-  }
+  },
+  "allowScripts": { "better-sqlite3": true, "esbuild": true }
 }
