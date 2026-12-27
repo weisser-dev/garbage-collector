@@ -1,0 +1,45 @@
+import type { Item } from '@gc/shared';
+
+const COLUMNS: [string, (i: Item) => string | number | undefined][] = [
+  ['id', (i) => i.id],
+  ['batch_id', (i) => i.batchId],
+  ['created_at', (i) => i.createdAt],
+  ['status', (i) => i.status],
+  ['file_name', (i) => i.originalName],
+  ['name', (i) => i.identification?.name],
+  ['brand', (i) => i.identification?.brand],
+  ['model', (i) => i.identification?.model],
+  ['category', (i) => i.identification?.category],
+  ['condition', (i) => i.identification?.condition],
+  ['summary_de', (i) => i.identification?.summary.de],
+  ['summary_en', (i) => i.identification?.summary.en],
+  ['confidence', (i) => i.identification?.confidence],
+  ['verdict', (i) => i.valuation?.verdict],
+  ['realistic_price_eur', (i) => priced(i)?.realisticPriceEur],
+  ['min_price_eur', (i) => priced(i)?.minPriceEur],
+  ['median_price_eur', (i) => priced(i)?.medianPriceEur],
+  ['max_price_eur', (i) => priced(i)?.maxPriceEur],
+  ['threshold_eur', (i) => i.valuation?.effectiveThresholdEur],
+  ['comparables', (i) => i.valuation?.comparableCount],
+  ['offers', (i) => i.valuation?.offerCount],
+  ['sale_chance', (i) => priced(i)?.saleChance],
+  ['sale_chance_score', (i) => priced(i)?.saleChanceScore],
+  ['error', (i) => i.error?.message],
+];
+
+/** Prices are zero placeholders when there are no comparables; leave those cells empty. */
+const priced = (i: Item) => (i.valuation?.comparableCount ? i.valuation : undefined);
+
+function cell(value: string | number | undefined): string {
+  if (value === undefined) return '';
+  if (typeof value === 'number') return String(value);
+  // A leading =, +, - or @ would run as a formula in a spreadsheet.
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+/** RFC 4180, with a BOM so that Excel reads umlauts correctly. */
+export function toCsv(items: Item[]): string {
+  const rows = [COLUMNS.map(([name]) => name), ...items.map((i) => COLUMNS.map(([, get]) => cell(get(i))))];
+  return `\uFEFF${rows.map((r) => r.join(',')).join('\r\n')}\r\n`;
+}

@@ -1,0 +1,33 @@
+services:
+  garbage-collector:
+    build:
+      context: .
+      args:
+        # Set to "true" to use your own Claude or ChatGPT subscription through the official CLIs.
+        WITH_CLAUDE_CLI: ${WITH_CLAUDE_CLI:-false}
+        WITH_CODEX_CLI: ${WITH_CODEX_CLI:-false}
+    image: garbage-collector
+    init: true
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: 8787
+    ports:
+      # The app has no login. Keep it on localhost behind a reverse proxy with HTTPS (phones need HTTPS for the
+      # camera and for installing the PWA), or set GC_BIND to a LAN address you trust.
+      - "${GC_BIND:-127.0.0.1}:${GC_PORT:-8787}:8787"
+    volumes:
+      - data:/data
+      # Logins of the CLIs. Log in once inside the container, so that it gets its own session:
+      #   docker compose run --rm -it garbage-collector claude     (then /login)
+      #   docker compose run --rm -it garbage-collector codex login --device-auth
+      # For Claude you can instead run `claude setup-token` anywhere and set CLAUDE_CODE_OAUTH_TOKEN in .env.
+      # To use an existing directory, mount it to /config/claude or /config/codex. It must be writable for uid
+      # 1000, because the CLIs refresh their tokens.
+      - config:/config
+
+volumes:
+  data:
+  config:

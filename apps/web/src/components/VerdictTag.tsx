@@ -1,0 +1,24 @@
+import type { Item } from '@gc/shared';
+import { useI18n } from '../i18n';
+import { isBusy, verdictOf } from '../format';
+import { VerdictIcon } from './Icons';
+
+/** The luggage-tag label: verdict when finished, progress or failure before that. */
+export function VerdictTag({ item }: { item: Item }) {
+  const { t } = useI18n();
+  if (isBusy(item)) {
+    return (
+      <span className="tag tag-busy">
+        <span className="spinner" aria-hidden="true" />
+        {t.status[item.status]}
+      </span>
+    );
+  }
+  const verdict = verdictOf(item);
+  return (
+    <span className={`tag tag-${verdict}`}>
+      <VerdictIcon verdict={verdict} />
+      {item.status === 'error' ? t.status.error : t.verdict[verdict]}
+    </span>
+  );
+}

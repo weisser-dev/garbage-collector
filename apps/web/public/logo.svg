@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Garbage Collector">
+  <rect width="512" height="512" rx="112" fill="#17443c"/>
+  <!-- lid, knocked open -->
+  <g transform="rotate(-24 132 214)">
+    <rect x="92" y="190" width="220" height="38" rx="14" fill="#f4f0e6"/>
+    <rect x="166" y="156" width="72" height="44" rx="14" fill="none" stroke="#f4f0e6" stroke-width="20"/>
+  </g>
+  <!-- the find -->
+  <path d="M262 158h116l44 56-102 118-102-118z" fill="#eab23f"/>
+  <path d="M262 158l24 56h68l24-56z" fill="#f8d57e"/>
+  <path d="M218 214h204l-102 118z" fill="#d8982a"/>
+  <path d="M286 214h68l-34 118z" fill="#eab23f"/>
+  <path d="M420 96q5 27 32 32-27 5-32 32-5-27-32-32 27-5 32-32z" fill="#f8d57e"/>
+  <!-- bin -->
+  <path d="M122 270h268l-24 150a32 32 0 0 1-32 28H178a32 32 0 0 1-32-28z" fill="#f4f0e6"/>
+  <rect x="110" y="258" width="292" height="40" rx="14" fill="#f4f0e6" stroke="#17443c" stroke-width="10"/>
+  <path d="M194 330l10 80M256 330v80M318 330l-10 80" stroke="#17443c" stroke-width="22" stroke-linecap="round"/>
+</svg>
